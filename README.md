@@ -127,27 +127,9 @@ Start the development server:
 npm run dev
 ```
 
-<<<<<<< HEAD
 `npm run dev` serves `/api/overpass` through a Vite development middleware that uses the same handler as the Vercel function. Production deployments use `api/overpass.ts` as a Vercel serverless function. Set `OVERPASS_API_URL` and optionally `OVERPASS_FALLBACK_URL` in `.env.local` to configure server-side Overpass endpoints. The API accepts a query body and never forwards arbitrary URLs. You can also run `npx vercel dev` to test Vercel's serverless runtime locally.
 
 Open the local URL printed by Vite in your browser.
-=======
-Open the local URL printed by Vite, usually `http://localhost:5173`.
-
-### Environment configuration
-
-Review `.env.example` for the variables supported by this checkout. If the application needs a local environment file, create `.env` from that example and configure only variables the code actually reads.
-
-Example variables used by the imagery/data configuration may include:
-
-```dotenv
-VITE_OVERPASS_API_URL=https://overpass-api.de/api/interpreter
-VITE_OVERPASS_FALLBACK_URL=https://overpass.kumi.systems/api/interpreter
-VITE_IMAGERY_PROVIDER=carto_positron
-```
-
-These are public endpoints/settings, not API secrets. Do not place private credentials in `VITE_*` variables: Vite exposes those values to browser code. Public Overpass and map tile services have usage limits and provider terms; be respectful and show required attribution. The variables in your actual `.env.example` are the authoritative configuration for the current source.
->>>>>>> personal/main
 
 ---
 

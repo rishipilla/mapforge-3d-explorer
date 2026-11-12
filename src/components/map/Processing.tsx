@@ -2,7 +2,7 @@ import { css, keyframes } from "@emotion/react";
 import { Loader2 } from "lucide-react";
 
 export interface Building {
-  id: number;
+  id: number | string;
   tags: { [key: string]: string | undefined };
   geometry?: { lat: number; lng: number }[];
 }

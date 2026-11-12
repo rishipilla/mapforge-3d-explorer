@@ -121,7 +121,7 @@ function MapController({
     leafletMapRef.current = map;
 
     const handleMove = () => {
-      if (boxPxRef.current) emitChange(boxPxRef.current);
+      if (boxPxRef.current && !pendingBoundsRef.current) emitChange(boxPxRef.current);
     };
 
     const handleMoveEnd = () => {
