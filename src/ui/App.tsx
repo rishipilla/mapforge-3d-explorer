@@ -339,7 +339,7 @@ function App() {
       setHasFetchedBuildings(true);
       setStep(2);
 
-      const extrasQuery = `[out:json][timeout:12];(way["highway"](${bbox});way["natural"="water"](${bbox});relation["natural"="water"](${bbox});way["waterway"~"^(river|stream|canal)$"](${bbox});way["natural"="wood"](${bbox});way["landuse"="forest"](${bbox});way["landuse"="grass"](${bbox});way["natural"="grassland"](${bbox});way["leisure"="park"](${bbox});relation["leisure"="park"](${bbox});way["railway"="rail"](${bbox}););out body geom;`;
+      const extrasQuery = `[out:json][timeout:12];(way["highway"](${bbox});way["natural"="water"](${bbox});relation["natural"="water"](${bbox});way["waterway"~"^(river|stream|canal)$"](${bbox});way["natural"="wood"](${bbox});way["landuse"="forest"](${bbox});way["landuse"="grass"](${bbox});way["natural"="grassland"](${bbox});way["leisure"="park"](${bbox});relation["leisure"="park"](${bbox});way["railway"="rail"](${bbox});nwr["indoor"~"^(room|corridor|wall|door|window|ceiling|level)$"](${bbox});nwr["entrance"](${bbox});nwr["door"](${bbox});nwr["window"](${bbox});nwr["building:part"](${bbox}););out body geom;`;
       try {
         data = await overpassClientRef.current.request(extrasQuery, controller.signal);
       } catch (optionalError) {

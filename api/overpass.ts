@@ -18,7 +18,7 @@ const UPSTREAM_TIMEOUT_MS = 20_000;
 const MIRROR_HEDGE_DELAY_MS = 2_500;
 const DEFAULT_ENDPOINT = "https://overpass-api.de/api/interpreter";
 const DEFAULT_FALLBACK = "https://lz4.overpass-api.de/api/interpreter";
-const DEFAULT_FALLBACK_2 = "https://overpass.kumi.systems/api/interpreter";
+const DEFAULT_FALLBACK_2 = "https://maps.mail.ru/osm/tools/overpass/api/interpreter";
 
 // Simple in-memory cache: keyed by query text, TTL-based, size-capped.
 // Resets on cold start, which is fine — it just reduces repeat load during a warm instance's life.
@@ -54,11 +54,13 @@ function hashQuery(query: string): string {
 function configuredEndpoint(value: string | undefined, fallback: string): string {
   const endpoint = value || fallback;
   const parsed = new URL(endpoint);
+  const supportedPath = parsed.pathname === "/api/interpreter" ||
+    (parsed.hostname === "maps.mail.ru" && parsed.pathname === "/osm/tools/overpass/api/interpreter");
   if (
     parsed.protocol !== "https:" ||
     parsed.username ||
     parsed.password ||
-    parsed.pathname !== "/api/interpreter" ||
+    !supportedPath ||
     parsed.search ||
     parsed.hash
   ) {
@@ -112,11 +114,25 @@ async function fetchFromMirror(endpoint: string, query: string, signal: AbortSig
     };
   }
 
+  if (!responseText.trim()) {
+    return { status: 502, error: "Overpass returned an empty response." };
+  }
+
   let data: unknown;
   try {
     data = JSON.parse(responseText);
   } catch {
-    return { status: 502, error: "Overpass returned malformed JSON." };
+    const isHtml = /^\s*(?:<!doctype\s+html|<html\b|<body\b)/i.test(responseText);
+    return {
+      status: 502,
+      error: isHtml
+        ? "Overpass returned an HTML error page instead of JSON."
+        : "Overpass returned malformed JSON.",
+    };
+  }
+  if (data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string") {
+    const message = (data as { error: string }).error.trim().slice(0, 240);
+    return { status: 502, error: `Overpass returned an API error: ${message}` };
   }
   if (!data || typeof data !== "object" || !Array.isArray((data as { elements?: unknown }).elements)) {
     return { status: 502, error: "Overpass returned an invalid map data response." };
@@ -147,7 +163,8 @@ function requestOverpass(query: string, endpoints: string[]): Promise<UpstreamOu
       const hasTimeout = recordedFailures.some((failure) => failure.status === 504);
       const rateLimited = recordedFailures.length > 0 && recordedFailures.every((failure) => failure.status === 429);
       const unreachable = recordedFailures.length > 0 && recordedFailures.every((failure) => failure.status === 502);
-      const malformedResponse = recordedFailures.some((failure) => /malformed JSON|invalid map data response/i.test(failure.error));
+      const apiError = recordedFailures.find((failure) => /Overpass returned an API error:/i.test(failure.error));
+      const malformedResponse = recordedFailures.some((failure) => /malformed JSON|HTML error page|empty response|invalid map data response|Overpass returned an API error:/i.test(failure.error));
       const transientHttpFailure = recordedFailures.some((failure) => [406, 429, 502, 503, 504].includes(failure.status));
       finish({
         status: hasTimeout ? 504 : rateLimited ? 429 : unreachable ? 502 : 503,
@@ -158,7 +175,7 @@ function requestOverpass(query: string, endpoints: string[]): Promise<UpstreamOu
           : rateLimited
             ? "Overpass mirrors are rate limiting requests. Please wait and retry."
           : malformedResponse
-            ? "Overpass returned malformed or invalid map data. Please retry shortly."
+            ? apiError?.error ?? "Overpass returned malformed or invalid map data. Please retry shortly."
           : unreachable
               ? "Overpass mirrors could not be reached. Check the upstream service and retry."
               : transientHttpFailure

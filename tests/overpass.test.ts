@@ -173,7 +173,37 @@ describe("Overpass API proxy", () => {
     const response = createResponse();
     await overpass({ method: "POST", body: `malformed-${Date.now()}` }, response);
     assert.equal(response.statusCode, 502);
-    assert.match(response.body ?? "", /malformed.*(?:JSON|map data)/i);
+    assert.match(response.body ?? "", /(?:malformed.*(?:JSON|map data)|HTML error page)/i);
+  });
+
+  test("rejects empty upstream responses instead of treating them as empty map data", async () => {
+    process.env.OVERPASS_API_URL = "https://empty.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL = "https://empty-fallback.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL_2 = "https://empty-third.example/api/interpreter";
+    globalThis.fetch = async () => new Response("   ", { status: 200 });
+    const response = createResponse();
+    await overpass({ method: "POST", body: `empty-${Date.now()}` }, response);
+    assert.equal(response.statusCode, 502);
+    assert.match(response.body ?? "", /malformed or invalid map data/i);
+  });
+
+  test("falls back when an upstream returns an HTTP 200 API error without elements", async () => {
+    process.env.OVERPASS_API_URL = "https://blocked.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL = "https://working.example/api/interpreter";
+    const query = `api-error-query-${Date.now()}`;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: "Queries are permanently banned." }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ elements: [{ type: "way", id: 42 }] }), { status: 200 });
+    };
+    const response = createResponse();
+    await overpass({ method: "POST", body: query }, response);
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls, 2);
+    assert.deepEqual(JSON.parse(response.body ?? "{}").elements, [{ type: "way", id: 42 }]);
   });
 
   test("uses the LZ4 Overpass mirror as a default fallback", async () => {
@@ -193,7 +223,7 @@ describe("Overpass API proxy", () => {
     assert.equal(response.statusCode, 502);
     assert.ok(endpoints.includes("https://overpass-api.de/api/interpreter"));
     assert.ok(endpoints.includes("https://lz4.overpass-api.de/api/interpreter"));
-    assert.ok(endpoints.includes("https://overpass.kumi.systems/api/interpreter"));
+    assert.ok(endpoints.includes("https://maps.mail.ru/osm/tools/overpass/api/interpreter"));
     assert.ok(!endpoints.includes("https://overpass.openstreetmap.ru/api/interpreter"));
   });
 
@@ -232,6 +262,7 @@ describe("Overpass API proxy", () => {
     assert.match(app, /if \(controller\.signal\.aborted\)[\s\S]*?setBuildStatus\(""\)/);
     assert.match(app, /const query = `\[out:json\]\[timeout:15\]/);
     assert.match(app, /const extrasQuery = `\[out:json\]\[timeout:12\]/);
+    assert.match(app, /const extrasQuery = `[\s\S]*?nwr\["indoor"/);
     assert.match(app, /setStep\(2\);[\s\S]*?const extrasQuery/);
     assert.doesNotMatch(app, /p = p \+ \(85 - p\)/);
     assert.match(app, /Cancel generation/);

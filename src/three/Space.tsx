@@ -1,15 +1,41 @@
 import { useEffect, useRef, useMemo, useState } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { useAreaStore } from "@/state/areaStore";
-import { Edges, Html, Environment } from "@react-three/drei";
+import { Edges, Html } from "@react-three/drei";
 import * as THREE from "three";
 import { useActionStore } from "@/state/exportStore";
 import type { IndoorFeature } from "@/state/areaStore";
 import { GLTFExporter } from "three/examples/jsm/Addons.js";
 import Car from "./Car";
+import SceneErrorBoundary from "./SceneErrorBoundary";
 import instanceFleet from "@/api/axios";
-import { getBuildingStyle, ArchitecturalMaterials } from "@/materials/buildingMaterials";
+import {
+  ArchitecturalMaterials,
+  getSurfaceMaterial,
+  getRoofMaterial,
+  getSharedDetailMaterials,
+} from "@/materials/buildingMaterials";
 import { generateDemoInterior, type InteriorRoom } from "@/geometry/interiorGenerator";
+import {
+  generateBuildingBlueprint,
+  type BuildingBlueprint,
+} from "@/architecture/proceduralEngine";
+import { generateBuildingGeometry } from "@/architecture/buildingGeometry";
+import {
+  InstancedCityDetails,
+  type BuildingDetailEntry,
+} from "./InstancedCityDetails";
+import {
+  AtmosphereRig,
+  StreetFurnitureAndVegetation,
+  getGroundPreviewColor,
+  useUrbanEnvironmentMaterials,
+} from "./CityEnvironment";
+import {
+  useEnvironmentStore,
+  type TimeOfDay,
+} from "@/state/environmentStore";
+import { getConcreteTexturePair } from "@/materials/textureGenerator";
 
 const ROAD_MAT = new THREE.MeshStandardMaterial({ color: "#364253", roughness: 0.92 });
 const PATH_MAT = new THREE.MeshStandardMaterial({ color: "#728096", roughness: 0.9 });
@@ -647,6 +673,7 @@ function BuildingFloor({
   floorGap,
   active,
   highlighted,
+  floorMaterial,
   indoorFeatures,
   showIndoorData,
   showProceduralInterior,
@@ -668,6 +695,7 @@ function BuildingFloor({
   floorGap: number;
   active: boolean;
   highlighted: boolean;
+  floorMaterial?: THREE.Material;
   indoorFeatures: ProjectedIndoorFeature[];
   showIndoorData: boolean;
   showProceduralInterior: boolean;
@@ -703,12 +731,16 @@ function BuildingFloor({
     <group ref={floorRef} position={[0, floorLevel * floorHeight, 0]}>
       <mesh
         rotation={[-Math.PI / 2, 0, 0]}
+        castShadow
+        receiveShadow
         material={
           highlighted
             ? BUILDING_FLOOR_HIGHLIGHT_MAT
-            : active
-              ? BUILDING_ACTIVE_MAT
-              : ArchitecturalMaterials.Concrete()
+            : active && floorMaterial
+              ? floorMaterial
+              : active
+                ? BUILDING_ACTIVE_MAT
+                : ArchitecturalMaterials.Concrete()
         }
         onPointerOver={onHover}
         onPointerMove={onPointerMove}
@@ -777,6 +809,10 @@ function Building({
   reportedFloorCount,
   heightIsEstimated,
   floorCountIsEstimated,
+  blueprint,
+  generatedGeom,
+  timeOfDay,
+  onFloorViewActiveChange,
   indoorFeatures,
   indoorDataStatus,
   indoorDataError,
@@ -798,6 +834,10 @@ function Building({
   reportedFloorCount: number | null;
   heightIsEstimated: boolean;
   floorCountIsEstimated: boolean;
+  blueprint: BuildingBlueprint;
+  generatedGeom: ReturnType<typeof generateBuildingGeometry>;
+  timeOfDay: TimeOfDay;
+  onFloorViewActiveChange: (buildingId: string, active: boolean) => void;
   indoorFeatures: ProjectedIndoorFeature[];
   indoorDataStatus: "idle" | "loading" | "loaded" | "error";
   indoorDataError: string;
@@ -813,7 +853,9 @@ function Building({
   onSelect: (id: string | null) => void;
   tags: any;
 }) {
+  const { camera } = useThree();
   const [hovered, setHovered] = useState(false);
+  const [isFarLod, setIsFarLod] = useState(false);
   const [viewMode, setViewMode] = useState<"building" | "floor" | "exploded">("building");
   const [explorationActive, setExplorationActive] = useState(false);
   const [showFloorGeometry, setShowFloorGeometry] = useState(false);
@@ -825,10 +867,57 @@ function Building({
   const [hoverPos, setHoverPos] = useState<THREE.Vector3 | null>(null);
   const [showTranslations, setShowTranslations] = useState(false);
   const [showAdditionalInfo, setShowAdditionalInfo] = useState(false);
-  const buildingStyle = useMemo(() => getBuildingStyle(tags, isSelected), [tags, isSelected]);
+
+  const isHighlighted = hovered || isSelected;
+  const plinthMat = useMemo(
+    () =>
+      getSurfaceMaterial(
+        "architectural_concrete",
+        blueprint.palette.plinth,
+        isHighlighted
+      ),
+    [blueprint.palette.plinth, isHighlighted]
+  );
+  const roofMat = useMemo(
+    () => getRoofMaterial(blueprint, isHighlighted),
+    [blueprint, isHighlighted]
+  );
+  const revealMat = useMemo(
+    () => getSharedDetailMaterials(timeOfDay).shadowReveal,
+    [timeOfDay]
+  );
+  const primarySectionMat = useMemo(
+    () =>
+      getSurfaceMaterial(
+        blueprint.primaryMaterialKind,
+        blueprint.palette.primary,
+        isHighlighted
+      ),
+    [blueprint.primaryMaterialKind, blueprint.palette.primary, isHighlighted]
+  );
   const floorHeight = height / floorCount;
   const floorGap = floorHeight * floorGapRatio;
   const exploded = viewMode === "exploded";
+
+  useEffect(() => {
+    onFloorViewActiveChange(buildingId, showFloorGeometry);
+    return () => onFloorViewActiveChange(buildingId, false);
+  }, [buildingId, showFloorGeometry, onFloorViewActiveChange]);
+
+  const lodTick = useRef(blueprint.seed % 24);
+  useFrame(() => {
+    lodTick.current = (lodTick.current + 1) % 24;
+    if (lodTick.current !== 0) return;
+    if (isSelected || hovered) {
+      if (isFarLod) setIsFarLod(false);
+      return;
+    }
+    const dist =
+      camera.position.distanceTo(generatedGeom.worldCenter) -
+      generatedGeom.boundingRadius;
+    const far = dist > 560;
+    if (far !== isFarLod) setIsFarLod(far);
+  });
   const floorLevels = useMemo(() => {
     const mappedLevels = indoorFeatures.flatMap(
       (feature) => getIndoorFeatureLevels(feature.tags) ?? []
@@ -920,6 +1009,7 @@ function Building({
             floorGap={floorGap}
             active={hovered || isSelected}
             highlighted={selectedFloor === floorLevel}
+            floorMaterial={primarySectionMat}
             indoorFeatures={indoorFeatures}
             showIndoorData={showIndoorData}
             showProceduralInterior={showProceduralInterior}
@@ -943,10 +1033,31 @@ function Building({
           />
           )
         ))
-      ) : (
+      ) : isFarLod ? (
         <mesh
-          rotation={[-Math.PI / 2, 0, 0]}
-          material={hovered || isSelected ? ArchitecturalMaterials.Highlight() : buildingStyle.facadeMaterial}
+          geometry={generatedGeom.fallbackSilhouetteGeometry}
+          material={primarySectionMat}
+          castShadow
+          receiveShadow
+          onPointerOver={(event) => {
+            setHovered(true);
+            event.stopPropagation();
+          }}
+          onPointerMove={(event) => {
+            setHoverPos(event.point.clone());
+            event.stopPropagation();
+          }}
+          onPointerOut={(event) => {
+            setHovered(false);
+            event.stopPropagation();
+          }}
+          onClick={(event) => {
+            event.stopPropagation();
+            onSelect(isSelected ? null : buildingId);
+          }}
+        />
+      ) : (
+        <group
           onPointerOver={(event) => {
             setHovered(true);
             event.stopPropagation();
@@ -964,8 +1075,37 @@ function Building({
             onSelect(isSelected ? null : buildingId);
           }}
         >
-          <extrudeGeometry args={[shape, buildingExtrudeSettings]} />
-        </mesh>
+          <mesh
+            geometry={generatedGeom.plinthGeometry}
+            material={plinthMat}
+            castShadow
+            receiveShadow
+          />
+          {generatedGeom.sections.map((sec, idx) => (
+            <mesh
+              key={`sec-${idx}`}
+              geometry={sec.geometry}
+              material={getSurfaceMaterial(sec.materialKind, sec.color, isHighlighted)}
+              castShadow
+              receiveShadow
+            />
+          ))}
+          {generatedGeom.revealGeometries.map((revGeom, idx) => (
+            <mesh
+              key={`rev-${idx}`}
+              geometry={revGeom}
+              material={revealMat}
+              castShadow
+              receiveShadow
+            />
+          ))}
+          <mesh
+            geometry={generatedGeom.roofGeometry}
+            material={roofMat}
+            castShadow
+            receiveShadow
+          />
+        </group>
       )}
         {hovered && !isSelected && hoverPos && (
           <Html
@@ -984,7 +1124,10 @@ function Building({
                 whiteSpace: "nowrap",
               }}
             >
-              {tags.name || "Building"}
+              <div>{tags.name || "Building"}</div>
+              <div style={{ fontSize: "10px", fontWeight: 500, color: "#93c5fd", marginTop: "2px" }}>
+                {blueprint.styleLabel}
+              </div>
             </div>
           </Html>
         )}
@@ -1047,6 +1190,40 @@ function Building({
                   Hide
                 </button>
               </div>
+              <section
+                aria-label="Architectural identity"
+                style={{
+                  padding: "9px 10px",
+                  borderRadius: "8px",
+                  background: "#eef4fa",
+                  border: "1px solid #dbe5f0",
+                  fontSize: "11.5px",
+                  color: "#334155",
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+                  <span style={{ fontWeight: 700, color: "#0f172a" }}>Architectural identity</span>
+                  <span
+                    style={{
+                      fontSize: "9px",
+                      fontWeight: 700,
+                      padding: "2px 6px",
+                      borderRadius: "999px",
+                      background: blueprint.styleSource === "osm_tags" ? "#dcfce7" : "#fef3c7",
+                      color: blueprint.styleSource === "osm_tags" ? "#166534" : "#92400e",
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    {blueprint.styleSource === "osm_tags" ? "OSM-guided" : "Simulated"}
+                  </span>
+                </div>
+                <div>Style: <strong>{blueprint.styleLabel}</strong></div>
+                <div>Palette: {blueprint.palette.name}</div>
+                <div style={{ textTransform: "capitalize" }}>
+                  Roof: {blueprint.roof.roofType.replace(/_/g, " ")} · Facade: {blueprint.facade.windowPattern.replace(/_/g, " ")}
+                </div>
+              </section>
             {isSelected && (
               <section
                 aria-label="Exploded floor controls"
@@ -2039,7 +2216,13 @@ function RoadMesh({
   }, []);
 
   return (
-    <mesh ref={meshRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, yPos, 0]} material={material}>
+    <mesh
+      ref={meshRef}
+      rotation={[-Math.PI / 2, 0, 0]}
+      position={[0, yPos, 0]}
+      material={material}
+      receiveShadow
+    >
       <extrudeGeometry args={[shape, ROAD_EXTRUDE]} />
     </mesh>
   );
@@ -2058,6 +2241,8 @@ function BridgePillar({ cx, cz }: { cx: number; cz: number }) {
       ref={meshRef}
       position={[cx, BRIDGE_Y / 2, cz]}
       material={PILLAR_MAT}
+      castShadow
+      receiveShadow
     >
       <boxGeometry args={[0.6, BRIDGE_Y, 0.6]} />
     </mesh>
@@ -2080,13 +2265,27 @@ function FlatPolygonMesh({
     meshRef.current.userData.exportToGLB = true;
   }, []);
   return (
-    <mesh ref={meshRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, yPos, 0]} material={material}>
+    <mesh
+      ref={meshRef}
+      rotation={[-Math.PI / 2, 0, 0]}
+      position={[0, yPos, 0]}
+      material={material}
+      receiveShadow
+    >
       <extrudeGeometry args={[shape, FLAT_EXTRUDE]} />
     </mesh>
   );
 }
 
-function RoadMeshes() {
+function RoadMeshes({
+  roadMat,
+  sidewalkMat,
+  pathMat,
+}: {
+  roadMat: THREE.MeshStandardMaterial;
+  sidewalkMat: THREE.MeshStandardMaterial;
+  pathMat: THREE.MeshStandardMaterial;
+}) {
   const roads = useAreaStore((state) => state.roads);
   const projection = useAreaStore((state) => state.projection);
 
@@ -2097,7 +2296,8 @@ function RoadMeshes() {
       if (!road.geometry || road.geometry.length < 2) return [];
       const highwayType: string = road.tags?.highway ?? "";
       const halfW = ROAD_HALF_WIDTH[highwayType] ?? DEFAULT_ROAD_HALF_WIDTH;
-      const material = PEDESTRIAN_TYPES.has(highwayType) ? PATH_MAT : ROAD_MAT;
+      const isPedestrian = PEDESTRIAN_TYPES.has(highwayType);
+      const material = isPedestrian ? pathMat : roadMat;
       const isBridge = road.tags?.bridge === "yes";
       const yPos = isBridge ? BRIDGE_Y : 0;
 
@@ -2113,6 +2313,9 @@ function RoadMeshes() {
         ));
         const shape = buildRoadShape(pts2d, halfW);
         if (!shape) return [];
+        const sidewalkShape = !isPedestrian
+          ? buildRoadShape(pts2d, halfW + 0.72)
+          : null;
 
         // Pillar centroid: average of 2-D ribbon points.
         // In the mesh's local frame (rotated -90° around X), the scene-space
@@ -2120,15 +2323,27 @@ function RoadMeshes() {
         const cx = pts2d.reduce((s, p) => s + p.x, 0) / pts2d.length;
         const cz = -(pts2d.reduce((s, p) => s + p.y, 0) / pts2d.length);
 
-        return [{ shape, material, yPos, isBridge, cx, cz, key: `${road.id ?? i}-${ci}` }];
+        return [{
+          shape,
+          sidewalkShape,
+          material,
+          yPos,
+          isBridge,
+          cx,
+          cz,
+          key: `${road.id ?? i}-${ci}`,
+        }];
       });
     });
-  }, [roads, projection]);
+  }, [roads, projection, roadMat, pathMat]);
 
   return (
     <>
-      {roadItems.map(({ shape, material, yPos, isBridge, cx, cz, key }) => (
+      {roadItems.map(({ shape, sidewalkShape, material, yPos, isBridge, cx, cz, key }) => (
         <group key={key}>
+          {sidewalkShape && (
+            <RoadMesh shape={sidewalkShape} material={sidewalkMat} yPos={yPos - 0.025} />
+          )}
           <RoadMesh shape={shape} material={material} yPos={yPos} />
           {isBridge && <BridgePillar cx={cx} cz={cz} />}
         </group>
@@ -2139,7 +2354,7 @@ function RoadMeshes() {
 
 // ── Parks + grass ──────────────────────────────────────────────────────────
 
-function GreenMeshes() {
+function GreenMeshes({ parkMat }: { parkMat: THREE.MeshStandardMaterial }) {
   const parks = useAreaStore((state) => state.parks);
   const projection = useAreaStore((state) => state.projection);
 
@@ -2156,7 +2371,7 @@ function GreenMeshes() {
   return (
     <>
       {shapes.map(({ shape, key }) => (
-        <FlatPolygonMesh key={key} shape={shape} material={PARK_MAT} yPos={PARK_Y} />
+        <FlatPolygonMesh key={key} shape={shape} material={parkMat} yPos={PARK_Y} />
       ))}
     </>
   );
@@ -2164,7 +2379,7 @@ function GreenMeshes() {
 
 // ── Water polygons ─────────────────────────────────────────────────────────
 
-function WaterPolygonMeshes() {
+function WaterPolygonMeshes({ waterMat }: { waterMat: THREE.MeshStandardMaterial }) {
   const waterPolygons = useAreaStore((state) => state.waterPolygons);
   const projection = useAreaStore((state) => state.projection);
 
@@ -2181,7 +2396,7 @@ function WaterPolygonMeshes() {
   return (
     <>
       {shapes.map(({ shape, key }) => (
-        <FlatPolygonMesh key={key} shape={shape} material={WATER_MAT} yPos={WATER_POLYGON_Y} />
+        <FlatPolygonMesh key={key} shape={shape} material={waterMat} yPos={WATER_POLYGON_Y} />
       ))}
     </>
   );
@@ -2189,7 +2404,7 @@ function WaterPolygonMeshes() {
 
 // ── Rivers + streams (ribbon mesh) ────────────────────────────────────────
 
-function WaterRibbonMeshes() {
+function WaterRibbonMeshes({ waterMat }: { waterMat: THREE.MeshStandardMaterial }) {
   const rivers = useAreaStore((state) => state.rivers);
   const streams = useAreaStore((state) => state.streams);
   const projection = useAreaStore((state) => state.projection);
@@ -2224,7 +2439,7 @@ function WaterRibbonMeshes() {
   return (
     <>
       {shapes.map(({ shape, key }) => (
-        <RoadMesh key={key} shape={shape} material={WATER_MAT} yPos={WATER_RIBBON_Y} />
+        <RoadMesh key={key} shape={shape} material={waterMat} yPos={WATER_RIBBON_Y} />
       ))}
     </>
   );
@@ -2232,7 +2447,7 @@ function WaterRibbonMeshes() {
 
 // ── Forests ────────────────────────────────────────────────────────────────
 
-function ForestMeshes() {
+function ForestMeshes({ forestMat }: { forestMat: THREE.MeshStandardMaterial }) {
   const forests = useAreaStore((state) => state.forests);
   const projection = useAreaStore((state) => state.projection);
 
@@ -2249,7 +2464,7 @@ function ForestMeshes() {
   return (
     <>
       {shapes.map(({ shape, key }) => (
-        <FlatPolygonMesh key={key} shape={shape} material={FOREST_MAT} yPos={FOREST_Y} />
+        <FlatPolygonMesh key={key} shape={shape} material={forestMat} yPos={FOREST_Y} />
       ))}
     </>
   );
@@ -2295,9 +2510,49 @@ const GROUND_POSITION: [number, number, number] = [0, -0.25, 0];
 
 // sceneWidth / sceneDepth are computed in Space via useMemo(…, [center]) so they
 // only change when the user generates a new scene, never on canvas resize.
-function GroundPlane({ sceneWidth, sceneDepth }: { sceneWidth: number; sceneDepth: number }) {
+function GroundPlane({
+  sceneWidth,
+  sceneDepth,
+  timeOfDay,
+}: {
+  sceneWidth: number;
+  sceneDepth: number;
+  timeOfDay: TimeOfDay;
+}) {
   const meshRef = useRef<THREE.Mesh>(null!);
   const includeGroundPlane = useActionStore((state) => state.includeGroundPlane);
+
+  const groundMaterial = useMemo(() => {
+    const pair = getConcreteTexturePair();
+    const map = pair.map.clone();
+    const bumpMap = pair.bumpMap.clone();
+    const rx = Math.max(1, sceneWidth * 0.14);
+    const rz = Math.max(1, sceneDepth * 0.14);
+    map.repeat.set(rx, rz);
+    bumpMap.repeat.set(rx, rz);
+    map.needsUpdate = true;
+    bumpMap.needsUpdate = true;
+    return {
+      material: new THREE.MeshStandardMaterial({
+        color: getGroundPreviewColor(timeOfDay),
+        map,
+        bumpMap,
+        bumpScale: 0.02,
+        roughness: 0.94,
+        metalness: 0.02,
+      }),
+      map,
+      bumpMap,
+    };
+  }, [timeOfDay, sceneWidth, sceneDepth]);
+
+  useEffect(() => {
+    return () => {
+      groundMaterial.material.dispose();
+      groundMaterial.map.dispose();
+      groundMaterial.bumpMap.dispose();
+    };
+  }, [groundMaterial]);
 
   // Stable args tuple — only a new array when dimensions actually change.
   const boxArgs = useMemo<[number, number, number]>(
@@ -2316,7 +2571,12 @@ function GroundPlane({ sceneWidth, sceneDepth }: { sceneWidth: number; sceneDept
   // Top face sits at y = 0, flush with building bases.
   // X = longitudinal span, Z = latitudinal span (world Z after building rotation).
   return (
-    <mesh ref={meshRef} position={GROUND_POSITION} material={GROUND_PREVIEW_MAT}>
+    <mesh
+      ref={meshRef}
+      position={GROUND_POSITION}
+      material={groundMaterial.material}
+      receiveShadow
+    >
       <boxGeometry args={boxArgs} />
     </mesh>
   );
@@ -2357,6 +2617,7 @@ export function Export() {
     const exportRoot = new THREE.Group();
     const cloneExportable = (source: THREE.Object3D): THREE.Object3D | null => {
       if (source.userData?.excludeFromGLB === true) return null;
+      if (source instanceof THREE.InstancedMesh && source.count === 0) return null;
       const clone = source.clone(false);
       source.children.forEach((child) => {
         const childClone = cloneExportable(child);
@@ -2414,6 +2675,99 @@ export function Export() {
   return null;
 }
 
+function AtmosphereHud() {
+  const timeOfDay = useEnvironmentStore((s) => s.timeOfDay);
+  const setTimeOfDay = useEnvironmentStore((s) => s.setTimeOfDay);
+  const shadowsEnabled = useEnvironmentStore((s) => s.shadowsEnabled);
+  const setShadowsEnabled = useEnvironmentStore((s) => s.setShadowsEnabled);
+  const showStreetDetails = useEnvironmentStore((s) => s.showStreetDetails);
+  const setShowStreetDetails = useEnvironmentStore((s) => s.setShowStreetDetails);
+
+  const presets: Array<{ id: TimeOfDay; label: string }> = [
+    { id: "morning", label: "Morning" },
+    { id: "afternoon", label: "Afternoon" },
+    { id: "golden_hour", label: "Golden Hour" },
+    { id: "night", label: "Night" },
+  ];
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        bottom: "2.35rem",
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: 600,
+        display: "flex",
+        alignItems: "center",
+        gap: "4px",
+        padding: "5px 7px",
+        borderRadius: "10px",
+        backgroundColor: "rgba(11, 20, 32, 0.86)",
+        border: "1px solid rgba(51, 65, 85, 0.85)",
+        backdropFilter: "blur(8px)",
+        boxShadow: "0 10px 28px rgba(2, 8, 23, 0.35)",
+      }}
+    >
+      {presets.map((p) => {
+        const active = timeOfDay === p.id;
+        return (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => setTimeOfDay(p.id)}
+            style={{
+              padding: "5px 9px",
+              borderRadius: "6px",
+              border: active ? "1px solid #38bdf8" : "1px solid transparent",
+              background: active ? "#17365c" : "transparent",
+              color: active ? "#f8fafc" : "#94a3b8",
+              font: "600 11px system-ui, sans-serif",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {p.label}
+          </button>
+        );
+      })}
+      <div style={{ width: "1px", height: "16px", background: "#334155", margin: "0 3px" }} />
+      <button
+        type="button"
+        onClick={() => setShadowsEnabled(!shadowsEnabled)}
+        style={{
+          padding: "5px 8px",
+          borderRadius: "6px",
+          border: shadowsEnabled ? "1px solid #315c8e" : "1px solid transparent",
+          background: shadowsEnabled ? "#132944" : "transparent",
+          color: shadowsEnabled ? "#dbeafe" : "#64748b",
+          font: "600 11px system-ui, sans-serif",
+          cursor: "pointer",
+          whiteSpace: "nowrap",
+        }}
+      >
+        Shadows
+      </button>
+      <button
+        type="button"
+        onClick={() => setShowStreetDetails(!showStreetDetails)}
+        style={{
+          padding: "5px 8px",
+          borderRadius: "6px",
+          border: showStreetDetails ? "1px solid #315c8e" : "1px solid transparent",
+          background: showStreetDetails ? "#132944" : "transparent",
+          color: showStreetDetails ? "#dbeafe" : "#64748b",
+          font: "600 11px system-ui, sans-serif",
+          cursor: "pointer",
+          whiteSpace: "nowrap",
+        }}
+      >
+        City Props
+      </button>
+    </div>
+  );
+}
+
 export function Space({
   inspectorOpen,
   onInspectorOpenChange,
@@ -2434,8 +2788,21 @@ export function Space({
   const areas = useAreaStore((state) => state.areas);
   const indoorFeatures = useAreaStore((state) => state.indoorFeatures);
   const projection = useAreaStore((state) => state.projection);
+  const timeOfDay = useEnvironmentStore((state) => state.timeOfDay);
+  const shadowsEnabled = useEnvironmentStore((state) => state.shadowsEnabled);
+  const detailQuality = useEnvironmentStore((state) => state.detailQuality);
+  const showStreetDetails = useEnvironmentStore((state) => state.showStreetDetails);
+
   const [selectedBuildingId, setSelectedBuildingId] = useState<string | null>(null);
+  const [floorViewBuildingId, setFloorViewBuildingId] = useState<string | null>(null);
   const [activeWalkthroughFloor, setActiveWalkthroughFloor] = useState(0);
+
+  const urbanMats = useUrbanEnvironmentMaterials(timeOfDay);
+  useEffect(() => {
+    return () => {
+      Object.values(urbanMats).forEach((m) => m.dispose());
+    };
+  }, [urbanMats]);
 
   useEffect(() => {
     if (cameraView === "walkthrough" && !selectedBuildingId) {
@@ -2445,6 +2812,7 @@ export function Space({
 
   useEffect(() => {
     setSelectedBuildingId(null);
+    setFloorViewBuildingId(null);
     setActiveWalkthroughFloor(0);
   }, [areas, projection]);
 
@@ -2472,6 +2840,8 @@ export function Space({
       reportedFloorCount: number | null;
       heightIsEstimated: boolean;
       floorCountIsEstimated: boolean;
+      blueprint: BuildingBlueprint;
+      generatedGeom: ReturnType<typeof generateBuildingGeometry>;
       focusTarget: THREE.Vector3;
       focusDistance: number;
       tags: any;
@@ -2504,6 +2874,29 @@ export function Space({
           ? Math.min(osmLevels, MAX_BUILDING_FLOORS) * REPORTED_LEVEL_HEIGHT
           : DEFAULT_BUILDING_HEIGHT
       );
+      const footprintAreaScene = Math.abs(THREE.ShapeUtils.area(shapePoints.slice(0, -1)));
+      const footprintAreaSqM = footprintAreaScene / (0.48 * 0.48);
+
+      let sumLat = 0;
+      let sumLng = 0;
+      for (const pt of bld.geometry) {
+        sumLat += pt.lat;
+        sumLng += pt.lng;
+      }
+      const centroidLat = sumLat / bld.geometry.length;
+      const centroidLng = sumLng / bld.geometry.length;
+
+      const blueprint = generateBuildingBlueprint({
+        id: bld.id ?? index,
+        tags,
+        centroidLat,
+        centroidLng,
+        footprintAreaSqM,
+        heightMeters: height / 0.48,
+        floorCount,
+      });
+      const generatedGeom = generateBuildingGeometry(shape, height, floorCount, blueprint);
+
       const focusTarget = new THREE.Vector3(
         (bounds.min.x + bounds.max.x) / 2,
         height / 2,
@@ -2518,10 +2911,12 @@ export function Space({
         reportedFloorCount: osmLevels,
         heightIsEstimated: osmHeight === null,
         floorCountIsEstimated: osmLevels === null,
+        blueprint,
+        generatedGeom,
         focusTarget,
         focusDistance: Math.max(16, focusRadius * 2.7),
         tags,
-        footprintArea: Math.abs(THREE.ShapeUtils.area(shapePoints.slice(0, -1))),
+        footprintArea: footprintAreaScene,
         indoorOutline: shapePoints.slice(0, -1),
         indoorBounds: bounds,
         indoorFeatures: [],
@@ -2565,6 +2960,40 @@ export function Space({
 
     return result;
   }, [areas, indoorFeatures, projection]);
+
+  // Clean GPU geometry disposal when area changes or component unmounts
+  useEffect(() => {
+    return () => {
+      for (const b of buildingsData) {
+        b.generatedGeom.plinthGeometry.dispose();
+        b.generatedGeom.roofGeometry.dispose();
+        b.generatedGeom.fallbackSilhouetteGeometry.dispose();
+        b.generatedGeom.sections.forEach((s) => s.geometry.dispose());
+        b.generatedGeom.revealGeometries.forEach((g) => g.dispose());
+      }
+    };
+  }, [buildingsData]);
+
+  const detailEntries = useMemo<BuildingDetailEntry[]>(
+    () =>
+      buildingsData.map((b) => ({
+        buildingId: b.buildingId,
+        worldCenter: b.generatedGeom.worldCenter,
+        boundingRadius: b.generatedGeom.boundingRadius,
+        details: b.generatedGeom.details,
+      })),
+    [buildingsData]
+  );
+
+  const buildingBoundsList = useMemo(
+    () =>
+      buildingsData.map((b) => ({
+        box: b.indoorBounds,
+        outline: b.indoorOutline,
+      })),
+    [buildingsData]
+  );
+
   const selectedBuilding = buildingsData.find(
     (item) => item.buildingId === selectedBuildingId
   );
@@ -2586,9 +3015,21 @@ export function Space({
       : generateDemoInterior(selectedBuilding.shape, activeWalkthroughFloor).wallSegments;
   }, [selectedBuilding, activeWalkthroughFloor]);
 
+  const handleFloorViewActiveChange = useMemo(
+    () => (id: string, active: boolean) => {
+      setFloorViewBuildingId((current) => {
+        if (active) return id;
+        return current === id ? null : current;
+      });
+    },
+    []
+  );
+
   return (
     <div className="mapforge-scene">
+      <SceneErrorBoundary>
       <Canvas
+        shadows
         dpr={[1, 1.75]}
         gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
         camera={{
@@ -2598,17 +3039,37 @@ export function Space({
           position: [cameraDistance * 0.72, cameraDistance * 0.82, cameraDistance * 1.1],
         }}
       >
-      <color attach="background" args={["#101a28"]} />
-      <ambientLight intensity={0.72} />
-      <hemisphereLight args={["#d7e4f2", "#182437", 0.78]} />
-      <spotLight position={[10, 10, 10]} angle={0.28} penumbra={0.7} decay={0} intensity={1.45} />
-      <GroundPlane sceneWidth={groundSceneWidth} sceneDepth={groundSceneDepth} />
-      <GreenMeshes />
-      <WaterPolygonMeshes />
-      <ForestMeshes />
-      <WaterRibbonMeshes />
+      <AtmosphereRig
+        timeOfDay={timeOfDay}
+        shadowsEnabled={shadowsEnabled}
+        sceneSpan={sceneSpan}
+      />
+      <GroundPlane
+        sceneWidth={groundSceneWidth}
+        sceneDepth={groundSceneDepth}
+        timeOfDay={timeOfDay}
+      />
+      <GreenMeshes parkMat={urbanMats.parkMat} />
+      <WaterPolygonMeshes waterMat={urbanMats.waterMat} />
+      <ForestMeshes forestMat={urbanMats.forestMat} />
+      <WaterRibbonMeshes waterMat={urbanMats.waterMat} />
       <RailwayMeshes />
-      <RoadMeshes />
+      <RoadMeshes
+        roadMat={urbanMats.roadMat}
+        sidewalkMat={urbanMats.sidewalkMat}
+        pathMat={urbanMats.pathMat}
+      />
+      <StreetFurnitureAndVegetation
+        visible={showStreetDetails && buildingsData.length > 0}
+        buildingBoundsList={buildingBoundsList}
+        timeOfDay={timeOfDay}
+      />
+      <InstancedCityDetails
+        entries={detailEntries}
+        hiddenBuildingId={floorViewBuildingId}
+        timeOfDay={timeOfDay}
+        detailQuality={detailQuality}
+      />
       {buildingsData.map((item) => (
         <Building
           key={item.buildingId}
@@ -2619,6 +3080,10 @@ export function Space({
           reportedFloorCount={item.reportedFloorCount}
           heightIsEstimated={item.heightIsEstimated}
           floorCountIsEstimated={item.floorCountIsEstimated}
+          blueprint={item.blueprint}
+          generatedGeom={item.generatedGeom}
+          timeOfDay={timeOfDay}
+          onFloorViewActiveChange={handleFloorViewActiveChange}
           indoorFeatures={item.indoorFeatures}
           indoorDataStatus={indoorDataStatus}
           indoorDataError={indoorDataError}
@@ -2638,7 +3103,6 @@ export function Space({
           tags={item.tags}
         />
       ))}
-      <pointLight position={[-10, -10, -10]} decay={0} intensity={0.55} />
       {cameraView === "walkthrough" && selectedBuilding ? (
         <FirstPersonWalkthrough
           key={`${selectedBuilding.buildingId}-${activeWalkthroughFloor}`}
@@ -2656,8 +3120,9 @@ export function Space({
         />
       )}
       <Export />
-      <Environment preset="city" />
       </Canvas>
+      </SceneErrorBoundary>
+      {buildingsData.length > 0 && cameraView !== "walkthrough" && <AtmosphereHud />}
     </div>
   );
 }
