@@ -50,7 +50,8 @@ body,
   bottom: 58px;
   width: min(360px, calc(100vw - 40px));
   overflow-x: hidden;
-  overflow-y: auto;
+  height: min(700px, calc(100vh - 134px));
+  overflow: hidden;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: #94a3b8 transparent;
@@ -66,6 +67,127 @@ body,
   border-radius: 6px;
 }
 
+.building-inspector-panel .inspector-glass-card {
+  background: rgba(255, 255, 255, 0.78) !important;
+  border-color: rgba(255, 255, 255, 0.88) !important;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08), inset 0 1px rgba(255, 255, 255, 0.8);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.room-marker-anchor {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  color: #f8fafc;
+}
+
+.room-marker-anchor.is-distant .room-information-marker {
+  transform: scale(0.78);
+  opacity: 0.68;
+}
+
+.room-information-marker {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(186, 230, 253, 0.9);
+  border-radius: 50%;
+  background: rgba(8, 47, 73, 0.72);
+  box-shadow: 0 2px 8px rgba(2, 8, 23, 0.42), 0 0 0 2px rgba(56, 189, 248, 0.12);
+  cursor: pointer;
+  transition: transform 150ms ease, opacity 150ms ease, box-shadow 150ms ease;
+}
+
+.room-information-marker span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #67e8f9;
+}
+
+.room-information-marker:hover,
+.room-information-marker.is-selected {
+  transform: scale(1.18);
+  border-color: #a5f3fc;
+  box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.2), 0 4px 14px rgba(2, 8, 23, 0.45);
+}
+
+.room-marker-tooltip {
+  position: absolute;
+  top: 22px;
+  left: 50%;
+  z-index: 2;
+  max-width: min(190px, calc(100vw - 36px));
+  overflow: hidden;
+  padding: 4px 7px;
+  border: 1px solid rgba(186, 230, 253, 0.2);
+  border-radius: 6px;
+  background: rgba(8, 15, 29, 0.8);
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  backdrop-filter: blur(12px);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.room-information-popup {
+  position: absolute;
+  z-index: 20;
+  width: min(250px, calc(100vw - 40px));
+  max-height: min(42vh, 300px);
+  overflow-y: auto;
+  padding: 13px 14px 12px;
+  border: 1px solid rgba(125, 211, 252, 0.34);
+  border-radius: 12px;
+  background: rgba(8, 15, 29, 0.86);
+  box-shadow: 0 18px 44px rgba(2, 8, 23, 0.44), inset 0 1px rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-family: system-ui, sans-serif;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  animation: room-popup-in 150ms ease-out;
+}
+
+.room-information-popup.opens-right { left: 22px; }
+.room-information-popup.opens-left { right: 22px; }
+.room-information-popup.opens-above { bottom: 20px; }
+.room-information-popup.opens-below { top: 20px; }
+
+.room-information-close {
+  float: right;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px -5px 2px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  font-size: 17px;
+  cursor: pointer;
+}
+
+.room-information-heading { color: #f8fafc; font-size: 14px; font-weight: 600; }
+.room-information-subtitle { margin-top: 2px; color: #7dd3fc; font-size: 11px; font-weight: 500; text-transform: capitalize; }
+.room-information-description { margin: 8px 0; color: #dbeafe; font-size: 12px; font-weight: 400; }
+.room-information-detail { color: #cbd5e1; font-size: 11px; }
+.room-information-source { margin-top: 8px; color: #94a3b8; font-size: 10px; }
+
+@keyframes room-popup-in {
+  from { opacity: 0; transform: translateY(5px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 @media (max-width: 640px) {
   .building-inspector-panel {
     top: auto;
@@ -73,7 +195,8 @@ body,
     bottom: 12px;
     left: 10px;
     width: auto;
-    max-height: min(52vh, 430px);
+    height: min(64vh, 520px);
+    max-height: none;
     padding: 14px !important;
     border-radius: 10px !important;
   }

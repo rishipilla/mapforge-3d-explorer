@@ -13,18 +13,18 @@ type ApiResponse = {
 };
 
 const MAX_QUERY_BYTES = 256 * 1024;
-// Three 20s attempts are hedged over 5s, keeping the worst case under Vercel's 30s limit.
-const UPSTREAM_TIMEOUT_MS = 20_000;
-const MIRROR_HEDGE_DELAY_MS = 2_500;
-const DEFAULT_ENDPOINT = "https://overpass-api.de/api/interpreter";
-const DEFAULT_FALLBACK = "https://lz4.overpass-api.de/api/interpreter";
-const DEFAULT_FALLBACK_2 = "https://maps.mail.ru/osm/tools/overpass/api/interpreter";
+// Keep each mirror attempt comfortably inside the Vercel function's 30s limit.
+const UPSTREAM_TIMEOUT_MS = 18_000;
+const MIRROR_HEDGE_DELAY_MS = 1_500;
+const DEFAULT_FALLBACK = "https://overpass.private.coffee/api/interpreter";
 
 // Simple in-memory cache: keyed by query text, TTL-based, size-capped.
 // Resets on cold start, which is fine — it just reduces repeat load during a warm instance's life.
 const CACHE_TTL_MS = 8 * 60 * 1000; // 8 minutes
 const CACHE_MAX_ENTRIES = 200;
 const cache = new Map<string, { data: Record<string, unknown>; expiresAt: number }>();
+const inFlight = new Map<string, Promise<UpstreamOutcome>>();
+const endpointCooldowns = new Map<string, number>();
 
 function cacheGet(key: string): Record<string, unknown> | undefined {
   const entry = cache.get(key);
@@ -55,6 +55,7 @@ function configuredEndpoint(value: string | undefined, fallback: string): string
   const endpoint = value || fallback;
   const parsed = new URL(endpoint);
   const supportedPath = parsed.pathname === "/api/interpreter" ||
+    /^\/api-(?:na|ca|sa|as|af|oc)\/interpreter$/.test(parsed.pathname) ||
     (parsed.hostname === "maps.mail.ru" && parsed.pathname === "/osm/tools/overpass/api/interpreter");
   if (
     parsed.protocol !== "https:" ||
@@ -67,6 +68,28 @@ function configuredEndpoint(value: string | undefined, fallback: string): string
     throw new Error("Overpass endpoint configuration is invalid");
   }
   return parsed.toString();
+}
+
+function regionalEndpoint(query: string): string {
+  const match = query.match(/\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)/);
+  if (!match) return "https://ovp.dresel.systems/api/interpreter";
+  const lat = (Number(match[1]) + Number(match[3])) / 2;
+  const lon = (Number(match[2]) + Number(match[4])) / 2;
+  const region = lon > 110 && lat < -5 ? "oc"
+    : lon < -30 ? lat < -15 ? "sa" : lat < 10 && lon > -95 ? "ca" : "na"
+      : lon <= 60 ? lat < -5 ? "af" : "eu"
+        : "as";
+  const path = region === "eu" ? "/api/interpreter" : `/api-${region}/interpreter`;
+  return `https://ovp.dresel.systems${path}`;
+}
+
+function isLegacyUnavailableEndpoint(endpoint: string) {
+  const host = new URL(endpoint).hostname.toLowerCase();
+  // These configured endpoints were verified in the local development environment:
+  // overpass-api.de returns a permanent ban; its LZ4 mirror is covered by that ban;
+  // the old Kumi hostname serves HTML errors; Mail.ru currently returns 504s.
+  return host === "overpass-api.de" || host === "lz4.overpass-api.de" ||
+    host === "overpass.kumi.systems" || host === "maps.mail.ru";
 }
 
 function sendJson(res: ApiResponse, status: number, body: Record<string, unknown>) {
@@ -165,9 +188,9 @@ function requestOverpass(query: string, endpoints: string[]): Promise<UpstreamOu
       const unreachable = recordedFailures.length > 0 && recordedFailures.every((failure) => failure.status === 502);
       const apiError = recordedFailures.find((failure) => /Overpass returned an API error:/i.test(failure.error));
       const malformedResponse = recordedFailures.some((failure) => /malformed JSON|HTML error page|empty response|invalid map data response|Overpass returned an API error:/i.test(failure.error));
-      const transientHttpFailure = recordedFailures.some((failure) => [406, 429, 502, 503, 504].includes(failure.status));
+      const transientHttpFailure = recordedFailures.some((failure) => [406, 503].includes(failure.status));
       finish({
-        status: hasTimeout ? 504 : rateLimited ? 429 : unreachable ? 502 : 503,
+        status: hasTimeout ? 504 : rateLimited ? 429 : transientHttpFailure ? 503 : unreachable ? 502 : 503,
         error: timedOut
           ? "All Overpass mirrors timed out. Try a smaller map area or retry."
           : hasTimeout
@@ -176,10 +199,10 @@ function requestOverpass(query: string, endpoints: string[]): Promise<UpstreamOu
             ? "Overpass mirrors are rate limiting requests. Please wait and retry."
           : malformedResponse
             ? apiError?.error ?? "Overpass returned malformed or invalid map data. Please retry shortly."
-          : unreachable
-              ? "Overpass mirrors could not be reached. Check the upstream service and retry."
-              : transientHttpFailure
+          : transientHttpFailure
                 ? "All Overpass mirrors are temporarily unavailable. Please retry shortly."
+                : unreachable
+                  ? "Overpass mirrors could not be reached. Check the upstream service and retry."
                 : "All Overpass mirrors returned errors. Please retry shortly.",
         retryAfter: rateLimited ? recordedFailures.find((failure) => failure.retryAfter)?.retryAfter : undefined,
       });
@@ -200,6 +223,8 @@ function requestOverpass(query: string, endpoints: string[]): Promise<UpstreamOu
             return;
           }
           failures[index] = outcome;
+          endpointCooldowns.set(new URL(endpoints[index]).hostname, Date.now() +
+            (/permanently banned/i.test(outcome.error) ? 60 * 60_000 : 15_000));
           if (!isRetryableUpstreamStatus(outcome.status)) {
             finish(outcome);
           }
@@ -247,16 +272,35 @@ export default async function overpass(req: ApiRequest, res: ApiResponse) {
 
   let endpoints: string[];
   try {
-    endpoints = [
-      configuredEndpoint(process.env.OVERPASS_API_URL, DEFAULT_ENDPOINT),
-      configuredEndpoint(process.env.OVERPASS_FALLBACK_URL, DEFAULT_FALLBACK),
-      configuredEndpoint(process.env.OVERPASS_FALLBACK_URL_2, DEFAULT_FALLBACK_2),
-    ].filter((endpoint, index, list) => list.indexOf(endpoint) === index);
+    const candidates = [
+      process.env.OVERPASS_API_URL ? configuredEndpoint(process.env.OVERPASS_API_URL, "") : undefined,
+      regionalEndpoint(query),
+      process.env.OVERPASS_FALLBACK_URL ? configuredEndpoint(process.env.OVERPASS_FALLBACK_URL, "") : undefined,
+      process.env.OVERPASS_FALLBACK_URL_2 ? configuredEndpoint(process.env.OVERPASS_FALLBACK_URL_2, "") : undefined,
+      DEFAULT_FALLBACK,
+    ].filter((endpoint): endpoint is string => Boolean(endpoint))
+      .filter((endpoint, index, list) => list.indexOf(endpoint) === index)
+      .filter((endpoint) => !isLegacyUnavailableEndpoint(endpoint));
+    // Prefer a mirror not in cooldown. Keep at least one candidate for recovery probes.
+    const healthy = candidates.filter((endpoint) => (endpointCooldowns.get(new URL(endpoint).hostname) ?? 0) <= Date.now());
+    // Cooldowns only delay an endpoint when another mirror is healthy. If all
+    // mirrors are cooling down, probe them all so a recovery is not hidden.
+    endpoints = healthy.length ? healthy : candidates;
   } catch {
     return sendJson(res, 500, { error: "Overpass endpoint configuration is invalid." });
   }
 
-  const outcome = await requestOverpass(query, endpoints);
+  let pending = inFlight.get(cacheKey);
+  if (!pending) {
+    pending = requestOverpass(query, endpoints);
+    inFlight.set(cacheKey, pending);
+  }
+  let outcome: UpstreamOutcome;
+  try {
+    outcome = await pending;
+  } finally {
+    if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);
+  }
   if ("data" in outcome) {
     cacheSet(cacheKey, outcome.data);
     return sendJson(res, 200, outcome.data);

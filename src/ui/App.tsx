@@ -83,6 +83,18 @@ const BOX_HALF_LAT: Record<"small" | "medium" | "large", number> = {
   large: 0.029,
 };
 
+const OPTIONAL_LAYER_LABELS = [
+  "roads and bridges",
+  "water and waterways",
+  "parks and vegetation",
+  "railways",
+  "indoor features and building parts",
+];
+
+function createOptionalLayersQuery(bbox: string) {
+  return `[out:json][timeout:12];(way["highway"](${bbox});way["natural"="water"](${bbox});relation["natural"="water"](${bbox});way["waterway"~"^(river|stream|canal)$"](${bbox});way["natural"="wood"](${bbox});way["landuse"="forest"](${bbox});way["landuse"="grass"](${bbox});way["natural"="grassland"](${bbox});way["leisure"="park"](${bbox});relation["leisure"="park"](${bbox});way["railway"="rail"](${bbox});nwr["indoor"~"^(room|corridor|wall|door|window|ceiling|level)$"](${bbox});nwr["entrance"](${bbox});nwr["door"](${bbox});nwr["window"](${bbox});nwr["building:part"](${bbox}););out body geom;`;
+}
+
 function App() {
   const [isNextButtonDisabled, setIsNextButtonDisabled] = useState(true);
   const [areaData, setAreaData] = useState([]);
@@ -109,8 +121,8 @@ function App() {
   const [buildProgress, setBuildProgress] = useState(0);
   const [buildStatus, setBuildStatus] = useState("");
   const [fetchError, setFetchError] = useState("");
+  const [failedOptionalLayers, setFailedOptionalLayers] = useState<string[]>([]);
   const mapRef = useRef<MapComponentRef>(null);
-  const progressIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const requestControllerRef = useRef<AbortController | null>(null);
   const requestInFlightRef = useRef(false);
   const generationWorkflowRef = useRef(createGenerationWorkflow());
@@ -245,22 +257,31 @@ function App() {
     }
   };
 
-  const requestBuildings = async (): Promise<boolean> => {
+  const requestBuildings = async (optionalOnly = false): Promise<boolean> => {
     if (requestInFlightRef.current) return false;
     requestInFlightRef.current = true;
     const controller = new AbortController();
     requestControllerRef.current = controller;
     setIsFetchingBuildings(true);
-    setIndoorDataStatus("idle");
+    setIndoorDataStatus(optionalOnly ? "loading" : "idle");
     setFetchError("");
-    setBuildProgress(0);
-    setBuildStatus("Fetching map data from OpenStreetMap...");
+    setFailedOptionalLayers([]);
+    setBuildProgress(4);
+    setBuildStatus("Connecting to OpenStreetMap…");
+    const requestTimeout = window.setTimeout(() => {
+      controller.abort(new DOMException("Map data request timed out after 40 seconds. Please retry with a smaller area.", "TimeoutError"));
+    }, 40_000);
 
     try {
-    const south = areaData[1].lat;
-    const west = areaData[1].lng;
-    const north = areaData[0].lat;
-    const east = areaData[0].lng;
+    const lats = areaData.map((point: L.LatLng) => point.lat);
+    const lngs = areaData.map((point: L.LatLng) => point.lng);
+    const south = Math.min(...lats);
+    const north = Math.max(...lats);
+    const west = Math.min(...lngs);
+    const east = Math.max(...lngs);
+    if (![south, north, west, east].every(Number.isFinite) || south < -90 || north > 90 || west < -180 || east > 180 || south >= north || west >= east) {
+      throw new Error("The selected map bounds are invalid. Adjust the selection and retry.");
+    }
 
     // Lock projection parameters at generation time — never recalculated on resize.
     const SCENE_SCALE = 51000;
@@ -315,40 +336,69 @@ function App() {
     `);out body geom;`;
       void _legacyQuery;
       const query = `[out:json][timeout:15];(way["building"](${bbox});relation["building"](${bbox}););out body geom;`;
-      let data = await overpassClientRef.current.request(query, controller.signal);
-      setBuildProgress(45);
+      setBuildStatus("Downloading building footprints…");
+      let data = optionalOnly
+        ? { elements: buildings.filter((building) => building.geometry).map((building) => ({ type: building.osmType ?? (building.id < 0 ? "relation" : "way"), id: building.osmId ?? Math.abs(building.id), tags: building.tags, geometry: building.geometry!.map((point) => ({ lat: point.lat, lon: point.lng })) })) }
+        : await overpassClientRef.current.request(query, controller.signal);
+      const buildingResponseSummary = {
+        version: optionalOnly ? "cached building footprints" : data.version,
+        generator: optionalOnly ? "not refetched" : data.generator,
+        elements: data.elements.length,
+        buildingTagged: data.elements.filter((element: any) => Boolean(element?.tags?.building)).length,
+        geometryElements: data.elements.filter((element: any) => Array.isArray(element?.geometry)).length,
+      };
+      setBuildProgress(42);
       setBuildStatus("Processing building geometry…");
 
-      const blds: Building[] = data.elements
-        .filter((el: any) => el.tags?.building && el.type === "way" && Array.isArray(el.geometry) && el.geometry.length >= 4)
-        .filter((el: any, index: number, all: any[]) => all.findIndex((other) => other.id === el.id) === index)
-        .map((element: any) => ({
-          id: element.id,
+      const seenBuildingIds = new Set<string>();
+      const blds: Building[] = data.elements.flatMap((element: any) => {
+        const sourceId = `${element.type}/${element.id}`;
+        if (!element.tags?.building || !Number.isFinite(element.id) || seenBuildingIds.has(sourceId)) return [];
+        const rings = extractOuterRings(element).filter((ring) => ring.length >= 4);
+        if (!rings.length) return [];
+        seenBuildingIds.add(sourceId);
+        // Multipolygon building relations can contain several outer rings; render the largest footprint.
+        const ring = rings.sort((a, b) => b.length - a.length)[0];
+        return [{
+          id: element.type === "relation" ? -Math.abs(element.id) : element.id,
+          osmId: Math.abs(element.id),
+          osmType: element.type === "relation" ? "relation" : "way",
           tags: element.tags,
-          geometry: element.geometry
-            ? element.geometry.map((pt: any) => ({ lat: pt.lat, lng: pt.lon }))
-            : undefined,
-        }));
+          geometry: ring.map((point) => ({ lat: point.lat, lng: point.lon })),
+        }];
+      });
 
       if (controller.signal.aborted) return false;
       if (blds.length === 0) throw new Error("No valid building footprints were found in this area. Select a smaller or denser area and retry.");
-      setBuildProgress(70);
-      setBuildStatus(`Rendering ${blds.length} buildings…`);
+      setBuildProgress(58);
+      setBuildStatus(`Building ${blds.length} structures from mapped footprints…`);
       setBuildings(blds);
       appendAreas(blds);
       setHasFetchedBuildings(true);
       setStep(2);
 
-      const extrasQuery = `[out:json][timeout:12];(way["highway"](${bbox});way["natural"="water"](${bbox});relation["natural"="water"](${bbox});way["waterway"~"^(river|stream|canal)$"](${bbox});way["natural"="wood"](${bbox});way["landuse"="forest"](${bbox});way["landuse"="grass"](${bbox});way["natural"="grassland"](${bbox});way["leisure"="park"](${bbox});relation["leisure"="park"](${bbox});way["railway"="rail"](${bbox});nwr["indoor"~"^(room|corridor|wall|door|window|ceiling|level)$"](${bbox});nwr["entrance"](${bbox});nwr["door"](${bbox});nwr["window"](${bbox});nwr["building:part"](${bbox}););out body geom;`;
+      const extrasQuery = createOptionalLayersQuery(bbox);
+      setBuildProgress(68);
+      setBuildStatus("Loading roads, landscape and mapped interior details…");
+      let optionalLayersLoaded = true;
       try {
         data = await overpassClientRef.current.request(extrasQuery, controller.signal);
       } catch (optionalError) {
-        if (controller.signal.aborted) return true;
-        console.warn("Optional map layers failed to load:", optionalError);
-        setFetchError("Buildings are ready, but optional map layers could not be loaded.");
+        if (controller.signal.aborted && controller.signal.reason?.name !== "TimeoutError") {
+          setFetchError("Optional map-layer loading was canceled. Building footprints remain available.");
+        } else {
+          console.error("Optional OSM layer request failed:", optionalError);
+          const detail = controller.signal.reason?.name === "TimeoutError"
+            ? controller.signal.reason.message
+            : optionalError instanceof Error ? optionalError.message : "Unknown network error";
+          setFetchError(`Buildings are ready. Failed optional layers: ${OPTIONAL_LAYER_LABELS.join(", ")}. ${detail}`);
+        }
+        setFailedOptionalLayers(OPTIONAL_LAYER_LABELS);
+        optionalLayersLoaded = false;
         data = { elements: [] };
       }
-      setBuildStatus("Loading optional map layers…");
+      setBuildProgress(88);
+      setBuildStatus("Preparing streets, landscape and indoor features…");
 
       const indoorFeatures: IndoorFeature[] = data.elements.flatMap((element: any) => {
         const tags = element.tags ?? {};
@@ -518,10 +568,13 @@ function App() {
       const els = data.elements as any[];
       const count = (pred: (el: any) => boolean) => els.filter(pred).length;
       console.group("OSM Features Available:");
-      console.log(`  buildings:      ${count((e) => !!e.tags?.building)}`);
+      console.log("  selected bounds:", bbox);
+      console.log("  building response:", buildingResponseSummary);
+      console.log("  optional response:", { version: data.version, generator: data.generator, elements: els.length });
+      console.log(`  valid building footprints generated: ${blds.length}`);
       console.log(`  indoor features:${indoorFeatures.length}`);
-      console.log(`  roads/paths:    ${count((e) => !!e.tags?.highway)}`);
-      console.log(`  bridges:        ${count((e) => !!e.tags?.highway && e.tags?.bridge === "yes")}`);
+      console.log(`  roads/paths:    ${rdElems.length}`);
+      console.log(`  bridges:        ${rdElems.filter((e: any) => e.tags?.bridge === "yes").length}`);
       console.log(`  railways:       ${count((e) => e.tags?.railway === "rail")}`);
       console.log(`  water polygons: ${count((e) => e.tags?.natural === "water")}`);
       console.log(`  rivers:         ${count((e) => e.tags?.waterway === "river")}`);
@@ -536,6 +589,7 @@ function App() {
       console.log(`  parking lots:   ${count((e) => e.tags?.landuse === "parking")}`);
       console.log(`  ─────────────────────────────`);
       console.log(`  total elements: ${els.length}`);
+      console.log("  sample elements:", els.slice(0, 5).map((element: any) => ({ type: element.type, id: element.id, tags: element.tags, geometryPoints: element.geometry?.length ?? element.members?.reduce((sum: number, member: any) => sum + (member.geometry?.length ?? 0), 0) ?? 0 })));
       console.groupEnd();
 
       setRoads(rdElems);
@@ -546,31 +600,33 @@ function App() {
       setStreams(streamElems);
       setForests(parsedForests);
       setRailways(railwayElems);
-      setIndoorDataStatus("idle");
+      setIndoorDataStatus(optionalLayersLoaded ? "loaded" : "error");
+      if (optionalLayersLoaded) setFailedOptionalLayers([]);
       setBuildStatus("Finalizing scene…");
       setBuildProgress(100);
-      setBuildStatus("Buildings ready");
+      setBuildStatus(optionalLayersLoaded ? "Map ready" : "Buildings ready; optional layers need retry");
       return true;
     } catch (error) {
-      clearInterval(progressIntervalRef.current!);
-      progressIntervalRef.current = null;
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted && controller.signal.reason?.name !== "TimeoutError") {
         setBuildProgress(0);
         setBuildStatus("");
         setIndoorDataStatus("idle");
         return false;
       }
-      const msg = error instanceof Error ? error.message : "Unknown error";
+      const msg = controller.signal.reason?.name === "TimeoutError"
+        ? controller.signal.reason.message
+        : error instanceof Error
+          ? error.message
+          : "Network request failed. Check your connection and retry.";
       setFetchError(`Failed to fetch map data: ${msg}`);
       setIndoorDataStatus("error");
       setBuildProgress(0);
       setBuildStatus("");
       return false;
     } finally {
-      clearInterval(progressIntervalRef.current!);
-      progressIntervalRef.current = null;
       requestInFlightRef.current = false;
       if (requestControllerRef.current === controller) requestControllerRef.current = null;
+      clearTimeout(requestTimeout);
       setIsFetchingBuildings(false);
       if (controller.signal.aborted) {
         setBuildProgress(0);
@@ -579,13 +635,14 @@ function App() {
     }
   };
 
-  const runGeneration = async (returnStep: number) => {
-    return generationWorkflowRef.current.run(requestBuildings, setStep, returnStep);
+  const runGeneration = async (returnStep: number, optionalOnly = false) => {
+    if (optionalOnly) return requestBuildings(true);
+    return generationWorkflowRef.current.run(() => requestBuildings(optionalOnly), setStep, returnStep);
   };
 
   const generate = () => runGeneration(0);
 
-  const retryIndoorData = () => runGeneration(step === 2 ? 2 : 0);
+  const retryIndoorData = () => runGeneration(step === 2 ? 2 : 0, step === 2 && hasFetchedBuildings);
 
   const handleClickNextStep = () => {
     if (step === 0) {
@@ -606,7 +663,6 @@ function App() {
     checkFleetLogin();
     return () => {
       requestControllerRef.current?.abort();
-      if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
     };
   }, []);
 
@@ -619,10 +675,15 @@ function App() {
         onInspectorToggle={() => setInspectorOpen((open) => !open)}
         onSettingsClick={() => setIsExportModal(true)}
       />
-      {fetchError && step === 2 && (
-        <div role="status" css={css({ position: "absolute", zIndex: 10000, top: "4.5rem", left: "50%", transform: "translateX(-50%)", padding: "0.65rem 0.9rem", borderRadius: 8, background: "#fff7ed", color: "#9a3412", border: "1px solid #fed7aa", boxShadow: "0 4px 16px rgba(0,0,0,.18)" })}>
-          {fetchError}
-          <button onClick={() => setFetchError("")} css={css({ marginLeft: "0.75rem", border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" })}>Dismiss</button>
+      {(isFetchingBuildings || fetchError) && step === 2 && (
+        <div role="status" aria-live="polite" css={css({ position: "absolute", zIndex: 10000, top: "4.5rem", left: "50%", transform: "translateX(-50%)", width: "min(560px, calc(100vw - 2rem))", boxSizing: "border-box", padding: "0.65rem 0.9rem", borderRadius: 8, background: fetchError ? "#fff7ed" : "#eff6ff", color: fetchError ? "#9a3412" : "#1e3a8a", border: fetchError ? "1px solid #fed7aa" : "1px solid #bfdbfe", boxShadow: "0 4px 16px rgba(0,0,0,.18)" })}>
+          <div>{isFetchingBuildings ? buildStatus : fetchError}</div>
+          {isFetchingBuildings && <div aria-label="Optional layer progress" css={css({ marginTop: 7, height: 4, borderRadius: 8, background: "#dbeafe", overflow: "hidden" })}><div css={css({ width: `${buildProgress}%`, height: "100%", background: "#2563eb", transition: "width 0.25s ease" })} /></div>}
+          {fetchError && failedOptionalLayers.length > 0 && <div css={css({ marginTop: 4, fontSize: 12 })}>Failed layers: {failedOptionalLayers.join(", ")}</div>}
+          <div css={css({ display: "flex", gap: 12, marginTop: 6, justifyContent: "flex-end" })}>
+            {isFetchingBuildings ? <button onClick={() => requestControllerRef.current?.abort()} css={css({ border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" })}>Cancel layer loading</button> : failedOptionalLayers.length > 0 ? <button onClick={retryIndoorData} css={css({ border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer", fontWeight: 700 })}>Retry missing layers</button> : null}
+            {fetchError && !isFetchingBuildings && <button onClick={() => setFetchError("")} css={css({ border: 0, background: "transparent", color: "inherit", textDecoration: "underline", cursor: "pointer" })}>Dismiss</button>}
+          </div>
         </div>
       )}
 
@@ -726,24 +787,27 @@ function App() {
 
       <FullscreenModal isOpen={steps[step] == "processing"}>
         <Column gap="2rem">
-          <Column gap="0.5rem">
-            <Title>Generating 3D Map</Title>
-            <Description>{buildStatus}</Description>
-          </Column>
+          <div css={css({ display: "flex", alignItems: "center", gap: "0.85rem" })}>
+            <Loader2 css={css({ color: "#0878e8", animation: `${spinAnimation} 1.1s linear infinite`, flex: "none" })} size={26} aria-hidden="true" />
+            <Column gap="0.5rem">
+              <Title>Generating 3D Map</Title>
+              <div role="status" aria-live="polite"><Description>{buildStatus || "Preparing generation…"}</Description></div>
+            </Column>
+          </div>
           {hasFetchedBuildings && <Description>{buildings.length} building footprints processed</Description>}
           <div css={css({ width: "100%" })}>
-            <div css={css({ background: "#e5e7eb", borderRadius: "100px", height: "8px", overflow: "hidden" })}>
+            <div role="progressbar" aria-label="Map generation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(buildProgress)} css={css({ position: "relative", background: "#e5e7eb", borderRadius: "100px", height: "8px", overflow: "hidden" })}>
               <div css={css({
-                width: buildStatus.toLowerCase().includes("loading optional") ? "30%" : `${buildProgress}%`,
+              width: `${buildProgress}%`,
                 height: "100%",
                 background: "linear-gradient(90deg, #007bff, #0057cc)",
                 borderRadius: "100px",
                 transition: "width 0.25s ease",
-                animation: buildStatus.toLowerCase().includes("loading optional") ? `${indeterminateProgress} 1.2s ease-in-out infinite` : "none",
               })} />
+              {isFetchingBuildings && <div css={css({ position: "absolute", top: 0, bottom: 0, width: "28px", background: "linear-gradient(90deg, transparent, #ffffff88, transparent)", animation: `${indeterminateProgress} 1.8s ease-in-out infinite`, pointerEvents: "none" })} />}
             </div>
             <div css={css({ marginTop: "0.5rem", fontSize: "13px", color: "#9aa0a6", textAlign: "right" })}>
-              {buildStatus.toLowerCase().includes("loading optional") ? "Waiting for optional layers" : `${Math.round(buildProgress)}%`}
+              {`${Math.round(buildProgress)}% · ${buildProgress < 45 ? "Fetching map data" : buildProgress < 70 ? "Generating buildings" : buildProgress < 100 ? "Finishing scene" : "Complete"}`}
             </div>
           </div>
           <Button isShow={isFetchingBuildings} onClick={() => requestControllerRef.current?.abort()}>

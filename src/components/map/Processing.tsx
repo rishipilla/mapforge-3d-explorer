@@ -3,6 +3,8 @@ import { Loader2 } from "lucide-react";
 
 export interface Building {
   id: number;
+  osmId?: number;
+  osmType?: "way" | "relation";
   tags: { [key: string]: string | undefined };
   geometry?: { lat: number; lng: number }[];
 }

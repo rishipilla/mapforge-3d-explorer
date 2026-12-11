@@ -127,27 +127,26 @@ Start the development server:
 npm run dev
 ```
 
-<<<<<<< HEAD
-`npm run dev` serves `/api/overpass` through a Vite development middleware that uses the same handler as the Vercel function. Production deployments use `api/overpass.ts` as a Vercel serverless function. Set `OVERPASS_API_URL` and optionally `OVERPASS_FALLBACK_URL` in `.env.local` to configure server-side Overpass endpoints. The API accepts a query body and never forwards arbitrary URLs. You can also run `npx vercel dev` to test Vercel's serverless runtime locally.
+`npm run dev` serves `/api/overpass` and `/api/building-info` through Vite middleware. Production deployments use the corresponding files in `api/` as Vercel serverless functions. Set server-side variables in `.env.local` or the deployment environment. You can also run `npx vercel dev` to test the serverless runtime locally.
 
-Open the local URL printed by Vite in your browser.
-=======
 Open the local URL printed by Vite, usually `http://localhost:5173`.
 
 ### Environment configuration
 
-Review `.env.example` for the variables supported by this checkout. If the application needs a local environment file, create `.env` from that example and configure only variables the code actually reads.
+Review `.env.example` for supported variables and copy it to `.env.local` for local configuration. Overpass overrides are optional; MapForge selects a regional endpoint by default.
 
-Example variables used by the imagery/data configuration may include:
+Building information credentials must stay server-side. Do not prefix them with `VITE_`.
 
 ```dotenv
-VITE_OVERPASS_API_URL=https://overpass-api.de/api/interpreter
-VITE_OVERPASS_FALLBACK_URL=https://overpass.kumi.systems/api/interpreter
+BUILDING_INFO_API_ENABLED=true
+BUILDING_INFO_API_URL=
+BUILDING_INFO_API_KEY=
 VITE_IMAGERY_PROVIDER=carto_positron
 ```
 
-These are public endpoints/settings, not API secrets. Do not place private credentials in `VITE_*` variables: Vite exposes those values to browser code. Public Overpass and map tile services have usage limits and provider terms; be respectful and show required attribution. The variables in your actual `.env.example` are the authoritative configuration for the current source.
->>>>>>> personal/main
+The building information endpoint is `/api/building-info`. This checkout does not specify a vendor or its API documentation, so it ships with a provider interface but no vendor request/response adapter. Until a documented adapter is added in `api/buildingInfoProvider.ts`, the inspector clearly reports that external information is unavailable and continues to show OpenStreetMap tags. Once a provider is selected, implement its documented authentication, request fields, response mapping, source attribution, and external link in that server-side adapter; the API key remains on the backend.
+
+`VITE_IMAGERY_PROVIDER` is a public display setting. Public Overpass and map tile services have usage limits and provider terms; respect those limits and show required attribution.
 
 ---
 

@@ -36,11 +36,27 @@ import {
   type TimeOfDay,
 } from "@/state/environmentStore";
 import { getConcreteTexturePair } from "@/materials/textureGenerator";
+import { fetchBuildingInformation, type BuildingInformation, type BuildingInfoResult } from "@/services/buildingInfoClient";
+import { FLOOR_SEPARATION_DEFAULT, FLOOR_SEPARATION_MAX, FLOOR_SEPARATION_MIN, getExplodedRoofOffset, getFloorBaseY } from "./floorSeparation";
 
 const ROAD_MAT = new THREE.MeshStandardMaterial({ color: "#364253", roughness: 0.92 });
 const PATH_MAT = new THREE.MeshStandardMaterial({ color: "#728096", roughness: 0.9 });
 const BUILDING_MAT = new THREE.MeshStandardMaterial({ color: "#aeb9c5", roughness: 0.82 });
 const BUILDING_ACTIVE_MAT = new THREE.MeshStandardMaterial({ color: "#60a5fa", roughness: 0.62 });
+const EXPLODED_SUPPORT_GEOMETRY = new THREE.BoxGeometry(0.14, 1, 0.14);
+const EXPLODED_SUPPORT_MATERIAL = new THREE.MeshStandardMaterial({ color: "#64748b", roughness: 0.7, metalness: 0.08 });
+const transparentMaterials = new WeakMap<THREE.Material, THREE.Material>();
+function transparentMaterial(material: THREE.Material) {
+  let ghost = transparentMaterials.get(material);
+  if (!ghost) {
+    ghost = material.clone();
+    ghost.transparent = true;
+    ghost.opacity = 0.22;
+    ghost.depthWrite = false;
+    transparentMaterials.set(material, ghost);
+  }
+  return ghost;
+}
 // Opaque ground material used in GLB export
 const GROUND_MAT = new THREE.MeshStandardMaterial({ color: "#888888", roughness: 1, metalness: 0 });
 // Ghost version shown in the browser preview — same colour, barely visible
@@ -74,7 +90,6 @@ const DEFAULT_BUILDING_HEIGHT = 10;
 const DEFAULT_FLOOR_HEIGHT = 2.8;
 const REPORTED_LEVEL_HEIGHT = 2.2;
 const FLOOR_SLAB_THICKNESS = 0.3;
-const DEFAULT_EXPLODED_FLOOR_GAP_RATIO = 0.5;
 const BUILDING_FLOOR_HIGHLIGHT_MAT = new THREE.MeshStandardMaterial({
   color: "#38bdf8",
   roughness: 0.52,
@@ -240,18 +255,119 @@ function isPointInPolygon(point: THREE.Vector2, polygon: THREE.Vector2[]): boole
   return inside;
 }
 
+function RoomInformationMarker({
+  position,
+  title,
+  subtitle,
+  description,
+  source,
+  details,
+  selected,
+  onSelect,
+  onClose,
+}: {
+  position: [number, number, number];
+  title: string;
+  subtitle: string;
+  description?: string;
+  source: string;
+  details: string[];
+  selected: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+}) {
+  const { camera } = useThree();
+  const markerRef = useRef<THREE.Group>(null!);
+  const sampleClock = useRef(0);
+  const [hovered, setHovered] = useState(false);
+  const [visibilityLevel, setVisibilityLevel] = useState(2);
+  const [popupSide, setPopupSide] = useState<"left" | "right">("right");
+  const [popupVertical, setPopupVertical] = useState<"above" | "below">("above");
+
+  useFrame((_, delta) => {
+    sampleClock.current += delta;
+    if (sampleClock.current < 0.3 || !markerRef.current) return;
+    sampleClock.current = 0;
+    const worldPosition = markerRef.current.getWorldPosition(new THREE.Vector3());
+    const distance = camera.position.distanceTo(worldPosition);
+    const nextLevel = distance < 80 ? 2 : distance < 140 ? 1 : 0;
+    if (nextLevel !== visibilityLevel) setVisibilityLevel(nextLevel);
+    if (selected) {
+      const projected = worldPosition.clone().project(camera);
+      const screenX = (projected.x + 1) * window.innerWidth / 2;
+      const screenY = (1 - projected.y) * window.innerHeight / 2;
+      const nextSide = screenX > window.innerWidth - 280 ? "left" : "right";
+      if (nextSide !== popupSide) setPopupSide(nextSide);
+      const nextVertical = screenY < 190 ? "below" : screenY > window.innerHeight - 190 ? "above" : "above";
+      if (nextVertical !== popupVertical) setPopupVertical(nextVertical);
+    }
+  });
+
+  useEffect(() => {
+    if (!selected) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && (target.closest(".room-information-popup") || target.closest(".room-information-marker"))) return;
+      onClose();
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [selected, onClose]);
+
+  return (
+    <group ref={markerRef} position={position}>
+      <Html center distanceFactor={24} visible={visibilityLevel > 0 || selected} style={{ pointerEvents: "auto" }}>
+        <div className={`room-marker-anchor${visibilityLevel === 1 ? " is-distant" : ""}`} onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}>
+          <button
+            type="button"
+            className={`room-information-marker${selected ? " is-selected" : ""}`}
+            aria-label={`Show information for ${title}`}
+            aria-pressed={selected}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => { event.stopPropagation(); selected ? onClose() : onSelect(); }}
+          >
+            <span />
+          </button>
+          {hovered && !selected && <div role="tooltip" className="room-marker-tooltip">{title}</div>}
+          {selected && (
+            <div className={`room-information-popup opens-${popupSide} opens-${popupVertical}`} role="dialog" aria-label={`${title} information`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+              <button type="button" className="room-information-close" aria-label="Close room information" onClick={onClose}>×</button>
+              <div className="room-information-heading">{title}</div>
+              <div className="room-information-subtitle">{subtitle}</div>
+              <p className="room-information-description">{description || "No description is mapped for this space."}</p>
+              {details.map((detail) => <div className="room-information-detail" key={detail}>{detail}</div>)}
+              <div className="room-information-source">Source: {source}</div>
+            </div>
+          )}
+        </div>
+      </Html>
+    </group>
+  );
+}
+
 function MappedIndoorFeature({
   feature,
   floorLabel,
   selected,
   onSelect,
+  onClose,
   floorSurfaceHeight,
+  showMarker,
 }: {
   feature: ProjectedIndoorFeature;
   floorLabel: string;
   selected: boolean;
   onSelect: () => void;
+  onClose: () => void;
   floorSurfaceHeight: number;
+  showMarker: boolean;
 }) {
   const areaGeometry = useMemo(() => {
     if (
@@ -313,7 +429,8 @@ function MappedIndoorFeature({
     feature.tags["room:name"] ||
     feature.tags.name ||
     feature.tags.ref ||
-    (feature.tags.indoor === "room" ? `Room ${feature.id}` : feature.tags.indoor);
+    (feature.tags.indoor === "room" ? `Room ${feature.id}` : feature.tags.indoor) ||
+    (hasEntrance ? "Building entrance" : "Building element");
 
   return (
     <group>
@@ -369,26 +486,18 @@ function MappedIndoorFeature({
           <meshBasicMaterial color="#fbbf24" />
         </mesh>
       )}
-      {(feature.tags.indoor === "room" || feature.tags.indoor === "corridor") && (
-        <Html
+      {showMarker && ((feature.tags.indoor === "room" || feature.tags.indoor === "corridor") || hasEntrance || feature.tags.indoor === "window" || feature.tags.indoor === "door") && (
+        <RoomInformationMarker
           position={[feature.center.x, floorSurfaceHeight + 0.11, -feature.center.y]}
-          center
-          distanceFactor={35}
-          style={{ pointerEvents: "none" }}
-        >
-          <div
-            style={{
-              padding: "2px 5px",
-              borderRadius: "3px",
-              background: selected ? "#b45309" : "rgba(15, 23, 42, 0.8)",
-              color: "#fff",
-              font: "600 10px system-ui, sans-serif",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {label} · {floorLabel}
-          </div>
-        </Html>
+          title={label}
+          subtitle={`${feature.tags.indoor || (hasEntrance ? "entrance" : "building element")} · Floor ${floorLabel}`}
+          description={feature.tags.description}
+          source="OpenStreetMap"
+          details={[feature.tags.width && `Width: ${feature.tags.width} m`, feature.tags.length && `Length: ${feature.tags.length} m`].filter(Boolean) as string[]}
+          selected={selected}
+          onSelect={onSelect}
+          onClose={onClose}
+        />
       )}
     </group>
   );
@@ -400,12 +509,20 @@ function ProceduralInterior({
   floorLevel,
   selectedRoomId,
   onRoomSelect,
+  onRoomClose,
+  showRoomMarkers,
+  showRooms = true,
+  showFurniture = true,
 }: {
   shape: THREE.Shape;
   floorSurfaceHeight: number;
   floorLevel: number;
   selectedRoomId?: string | number | null;
-  onRoomSelect?: (room: InteriorRoom) => void;
+  onRoomSelect?: (room: InteriorRoom | null) => void;
+  onRoomClose?: () => void;
+  showRoomMarkers: boolean;
+  showRooms?: boolean;
+  showFurniture?: boolean;
 }) {
   const { rooms, wallSegments, furnitureItems } = useMemo(
     () => generateDemoInterior(shape, floorLevel),
@@ -415,7 +532,7 @@ function ProceduralInterior({
   return (
     <group userData={{ exportToGLB: true }}>
       {/* Selectable Room Floor Surfaces with warm wood/tinted finish */}
-      {rooms.map((room) => {
+      {showRooms && rooms.map((room) => {
         const isSelected = selectedRoomId === room.id;
         return (
           <group key={room.id}>
@@ -436,35 +553,19 @@ function ProceduralInterior({
                 depthWrite={false}
               />
             </mesh>
-            {/* Interactive Room Label */}
-            <Html
-              position={[room.center.x, floorSurfaceHeight + 0.35, -room.center.y]}
-              center
-              distanceFactor={32}
-              style={{ pointerEvents: "none" }}
-            >
-              <div
-                style={{
-                  padding: "3px 6px",
-                  borderRadius: "4px",
-                  background: isSelected ? "rgba(2, 132, 199, 0.95)" : "rgba(15, 23, 42, 0.85)",
-                  color: "#fff",
-                  font: "600 10px system-ui, sans-serif",
-                  whiteSpace: "nowrap",
-                  border: isSelected ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.15)",
-                  boxShadow: "0 2px 6px rgba(0,0,0,0.3)",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: "1px",
-                }}
-              >
-                <span>{room.name}</span>
-                <span style={{ fontSize: "8px", color: isSelected ? "#e0f2fe" : "#f59e0b", fontWeight: 700 }}>
-                  DEMO INTERIOR
-                </span>
-              </div>
-            </Html>
+            {showRoomMarkers && (
+              <RoomInformationMarker
+                position={[room.center.x, floorSurfaceHeight + 0.18, -room.center.y]}
+                title={room.name}
+                subtitle={`${room.type} · Floor ${floorLevel < 0 ? `B${Math.abs(floorLevel)}` : floorLevel === 0 ? "G" : floorLevel}`}
+                description="This room is part of an illustrative procedural interior, not a verified floor plan."
+                source="Simulated architectural layout"
+                details={[`${room.furniture.length} illustrative furniture items`]}
+                selected={isSelected}
+                onSelect={() => onRoomSelect?.(room)}
+                onClose={() => onRoomClose?.()}
+              />
+            )}
           </group>
         );
       })}
@@ -498,7 +599,7 @@ function ProceduralInterior({
       })}
 
       {/* Architectural Low-Poly Furniture (Tables, Chairs, Desks, Sofas, Plants) */}
-      {furnitureItems.map((item) => (
+      {showFurniture && furnitureItems.map((item) => (
         <mesh
           key={item.id}
           position={[
@@ -551,6 +652,7 @@ function FirstPersonWalkthrough({
   const yaw = useRef(0);
   const pitch = useRef(0);
   const position = useRef(new THREE.Vector3());
+  const jumpVelocity = useRef(0);
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
   const outline = useMemo(() => {
@@ -558,8 +660,20 @@ function FirstPersonWalkthrough({
     return points[0]?.equals(points[points.length - 1]) ? points.slice(0, -1) : points;
   }, [shape]);
   const centroid = useMemo(() => {
-    const sum = outline.reduce((result, point) => result.add(point), new THREE.Vector2());
-    return outline.length ? sum.multiplyScalar(1 / outline.length) : new THREE.Vector2();
+    if (!outline.length) return new THREE.Vector2();
+    const bounds = new THREE.Box2().setFromPoints(outline);
+    let best = new THREE.Vector2().addVectors(bounds.min, bounds.max).multiplyScalar(0.5);
+    let bestClearance = -1;
+    for (let row = 1; row < 12; row++) for (let col = 1; col < 12; col++) {
+      const candidate = new THREE.Vector2(
+        THREE.MathUtils.lerp(bounds.min.x, bounds.max.x, col / 12),
+        THREE.MathUtils.lerp(bounds.min.y, bounds.max.y, row / 12),
+      );
+      if (!isPointInPolygon(candidate, outline)) continue;
+      const clearance = Math.min(...outline.map((point, index) => distanceToSegment(candidate, point, outline[(index + 1) % outline.length])));
+      if (clearance > bestClearance) { best = candidate; bestClearance = clearance; }
+    }
+    return best;
   }, [outline]);
 
   useEffect(() => {
@@ -572,12 +686,12 @@ function FirstPersonWalkthrough({
     const element = gl.domElement;
     const handleClick = () => {
       if (document.pointerLockElement !== element) {
-        void element.requestPointerLock();
+        void element.requestPointerLock().catch(() => undefined);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       const key = event.key.toLowerCase();
-      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) {
+      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", "shift", " "].includes(key)) {
         event.preventDefault();
         keys.current.add(key);
       }
@@ -596,15 +710,34 @@ function FirstPersonWalkthrough({
         Math.PI / 2.4
       );
     };
+    let lastTouch: { x: number; y: number } | null = null;
+    const handleTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (touch) lastTouch = { x: touch.clientX, y: touch.clientY };
+    };
+    const handleTouchMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch || !lastTouch) return;
+      yaw.current -= (touch.clientX - lastTouch.x) * 0.006;
+      pitch.current = THREE.MathUtils.clamp(pitch.current - (touch.clientY - lastTouch.y) * 0.006, -Math.PI / 2.4, Math.PI / 2.4);
+      lastTouch = { x: touch.clientX, y: touch.clientY };
+    };
+    const handleTouchEnd = () => { lastTouch = null; };
     element.addEventListener("click", handleClick);
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
     document.addEventListener("mousemove", handleMouseMove);
+    element.addEventListener("touchstart", handleTouchStart, { passive: true });
+    element.addEventListener("touchmove", handleTouchMove, { passive: true });
+    element.addEventListener("touchend", handleTouchEnd);
     return () => {
       element.removeEventListener("click", handleClick);
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
       document.removeEventListener("mousemove", handleMouseMove);
+      element.removeEventListener("touchstart", handleTouchStart);
+      element.removeEventListener("touchmove", handleTouchMove);
+      element.removeEventListener("touchend", handleTouchEnd);
       keys.current.clear();
       if (document.pointerLockElement === element) document.exitPointerLock();
     };
@@ -620,7 +753,8 @@ function FirstPersonWalkthrough({
     const right = new THREE.Vector3(Math.cos(yaw.current), 0, -Math.sin(yaw.current));
     const movement = forward.multiplyScalar(forwardInput).addScaledVector(right, sideInput);
     if (movement.lengthSq() > 0) {
-      movement.normalize().multiplyScalar(3 * Math.min(delta, 0.05));
+      const speed = input.has("shift") ? 6 : 3;
+      movement.normalize().multiplyScalar(speed * Math.min(delta, 0.05));
       const candidate = position.current.clone().add(movement);
       const localPoint = new THREE.Vector2(candidate.x, -candidate.z);
       const inside =
@@ -634,12 +768,30 @@ function FirstPersonWalkthrough({
       );
       if (inside && !hitsWall) position.current.copy(candidate);
     }
+    const floorY = floorLevel * floorHeight + 1.65;
+    if (input.has(" ") && position.current.y <= floorY + 0.01 && jumpVelocity.current === 0) {
+      jumpVelocity.current = 4.5;
+    }
+    if (jumpVelocity.current !== 0 || position.current.y > floorY) {
+      jumpVelocity.current -= 12 * Math.min(delta, 0.05);
+      position.current.y = Math.max(floorY, position.current.y + jumpVelocity.current * Math.min(delta, 0.05));
+      if (position.current.y === floorY) jumpVelocity.current = 0;
+    }
     camera.position.copy(position.current);
     camera.rotation.order = "YXZ";
     camera.rotation.set(pitch.current, yaw.current, 0);
   });
 
-  return null;
+  return (
+    <Html fullscreen zIndexRange={[30, 0]} style={{ pointerEvents: "none" }}>
+      <div style={{ position: "absolute", left: 18, bottom: 24, display: "grid", gridTemplateColumns: "repeat(3, 48px)", gap: 5, pointerEvents: "auto", touchAction: "none" }}>
+        {[ ["", "w"], ["a", "a"], ["s", "s"], ["d", "d"] ].map(([label, key]) => (
+          <button key={key} aria-label={`Move ${key}`} onPointerDown={(event) => { event.preventDefault(); keys.current.add(key); }} onPointerUp={() => keys.current.delete(key)} onPointerLeave={() => keys.current.delete(key)} style={{ gridColumn: key === "w" ? 2 : undefined, width: 48, height: 44, border: "1px solid #ffffff80", borderRadius: 10, background: "#0f172acc", color: "white", fontSize: 16, touchAction: "none" }}>{label || "▲"}</button>
+        ))}
+        <button aria-label="Jump" onPointerDown={() => keys.current.add(" ")} onPointerUp={() => keys.current.delete(" ")} style={{ gridColumn: 2, width: 48, height: 38, border: "1px solid #ffffff80", borderRadius: 10, background: "#0f172acc", color: "white", fontSize: 11, touchAction: "none" }}>Jump</button>
+      </div>
+    </Html>
+  );
 }
 
 function parseOsmHeight(value: unknown): number | null {
@@ -663,20 +815,30 @@ function formatMeters(value: number): string {
   return `${Number(value.toFixed(1))} m`;
 }
 
+function formatOsmAddress(tags: Record<string, string | undefined>): string | undefined {
+  const full = tags["addr:full"];
+  if (full) return full;
+  const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
+  return [street, tags["addr:suburb"] || tags["addr:city"] || tags["addr:town"] || tags["addr:village"], tags["addr:postcode"], tags["addr:country"]]
+    .filter(Boolean).join(", ") || undefined;
+}
+
 function BuildingFloor({
   shape,
   floorIndex,
   floorLevel,
   floorLabel,
   floorHeight,
+  separationRatio,
   exploded,
-  floorGap,
   active,
   highlighted,
   floorMaterial,
+  transparent,
   indoorFeatures,
   showIndoorData,
   showProceduralInterior,
+  showRoomMarkers,
   selectedRoomId,
   onRoomSelect,
   onHover,
@@ -691,16 +853,18 @@ function BuildingFloor({
   floorLevel: number;
   floorLabel: string;
   floorHeight: number;
+  separationRatio: number;
   exploded: boolean;
-  floorGap: number;
   active: boolean;
   highlighted: boolean;
   floorMaterial?: THREE.Material;
+  transparent: boolean;
   indoorFeatures: ProjectedIndoorFeature[];
   showIndoorData: boolean;
   showProceduralInterior: boolean;
+  showRoomMarkers: boolean;
   selectedRoomId: number | string | null;
-  onRoomSelect: (feature: ProjectedIndoorFeature | InteriorRoom) => void;
+  onRoomSelect: (feature: ProjectedIndoorFeature | InteriorRoom | null) => void;
   onHover: (event: any) => void;
   onPointerMove: (event: any) => void;
   onPointerOut: (event: any) => void;
@@ -717,12 +881,11 @@ function BuildingFloor({
 
   useFrame((_, delta) => {
     if (!floorRef.current) return;
-    const targetY = floorLevel * floorHeight +
-      (exploded ? floorIndex * floorGap : 0);
+    const targetY = getFloorBaseY(floorLevel, floorIndex, floorHeight, separationRatio, exploded);
     floorRef.current.position.y = THREE.MathUtils.damp(
       floorRef.current.position.y,
       targetY,
-      6,
+      12,
       delta
     );
   });
@@ -733,8 +896,9 @@ function BuildingFloor({
         rotation={[-Math.PI / 2, 0, 0]}
         castShadow
         receiveShadow
-        material={
-          highlighted
+        material={transparent
+          ? transparentMaterial(highlighted ? BUILDING_FLOOR_HIGHLIGHT_MAT : floorMaterial ?? ArchitecturalMaterials.Concrete())
+          : highlighted
             ? BUILDING_FLOOR_HIGHLIGHT_MAT
             : active && floorMaterial
               ? floorMaterial
@@ -763,7 +927,9 @@ function BuildingFloor({
               floorLabel={floorLabel}
               selected={selectedRoomId === feature.id}
               onSelect={() => onRoomSelect(feature)}
+              onClose={() => onRoomSelect(null)}
               floorSurfaceHeight={floorSurfaceHeight}
+              showMarker={showRoomMarkers}
             />
           ))}
       {showProceduralInterior && (
@@ -773,6 +939,10 @@ function BuildingFloor({
           floorLevel={floorLevel}
           selectedRoomId={selectedRoomId}
           onRoomSelect={onRoomSelect}
+          onRoomClose={() => onRoomSelect(null)}
+          showRoomMarkers={showRoomMarkers}
+          showRooms={!indoorFeatures.some((feature) => feature.tags.indoor === "room" && hasRenderableIndoorGeometry(feature))}
+          showFurniture={!indoorFeatures.some((feature) => feature.tags.indoor === "room" && hasRenderableIndoorGeometry(feature))}
         />
       )}
       {exploded && (
@@ -822,6 +992,10 @@ function Building({
   activeWalkthroughFloor,
   onWalkthroughFloorChange,
   buildingId,
+  osmId,
+  osmType,
+  latitude,
+  longitude,
   isSelected,
   inspectorOpen,
   onInspectorOpenChange,
@@ -847,6 +1021,10 @@ function Building({
   activeWalkthroughFloor: number;
   onWalkthroughFloorChange: (level: number) => void;
   buildingId: string;
+  osmId: number;
+  osmType: "way" | "relation";
+  latitude: number;
+  longitude: number;
   isSelected: boolean;
   inspectorOpen: boolean;
   onInspectorOpenChange: (open: boolean) => void;
@@ -854,19 +1032,79 @@ function Building({
   tags: any;
 }) {
   const { camera } = useThree();
+  const setAction = useActionStore((state) => state.setAction);
+  const setExportType = useActionStore((state) => state.setExportType);
   const [hovered, setHovered] = useState(false);
   const [isFarLod, setIsFarLod] = useState(false);
-  const [viewMode, setViewMode] = useState<"building" | "floor" | "exploded">("building");
+  const [viewMode, setViewMode] = useState<"building" | "floor" | "exploded" | "highlight" | "transparent" | "cutaway">("building");
   const [explorationActive, setExplorationActive] = useState(false);
   const [showFloorGeometry, setShowFloorGeometry] = useState(false);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
   const [selectedRoom, setSelectedRoom] = useState<ProjectedIndoorFeature | InteriorRoom | null>(null);
-  const [floorGapRatio, setFloorGapRatio] = useState(DEFAULT_EXPLODED_FLOOR_GAP_RATIO);
+  const [floorGapRatio, setFloorGapRatio] = useState(FLOOR_SEPARATION_DEFAULT);
   const [showIndoorData, setShowIndoorData] = useState(false);
   const [showProceduralInterior, setShowProceduralInterior] = useState(false);
   const [hoverPos, setHoverPos] = useState<THREE.Vector3 | null>(null);
   const [showTranslations, setShowTranslations] = useState(false);
   const [showAdditionalInfo, setShowAdditionalInfo] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<"information" | "controls">("information");
+  const inspectorTabPanelRef = useRef<HTMLDivElement>(null);
+  const [inspectorScrollPositions, setInspectorScrollPositions] = useState({ information: 0, controls: 0 });
+  const explodedRoofRef = useRef<THREE.Group>(null!);
+  const [buildingInfoStatus, setBuildingInfoStatus] = useState<BuildingInfoResult["status"] | "loading" | "idle">("idle");
+  const [buildingInfoMessage, setBuildingInfoMessage] = useState("Select this building to check for external information.");
+  const [externalBuildingInfo, setExternalBuildingInfo] = useState<BuildingInformation | null>(null);
+  const [buildingInfoRetry, setBuildingInfoRetry] = useState(0);
+
+  useEffect(() => {
+    if (inspectorTabPanelRef.current) inspectorTabPanelRef.current.scrollTop = inspectorScrollPositions[inspectorTab];
+  }, [inspectorTab, inspectorScrollPositions]);
+
+  useEffect(() => {
+    if (!isSelected) return;
+    let active = true;
+    setBuildingInfoStatus("loading");
+    setBuildingInfoMessage("Checking for additional building information…");
+    const address = formatOsmAddress(tags);
+    const metadata = Object.fromEntries(Object.entries(tags)
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string")
+      .slice(0, 40)
+      .map(([key, value]) => [key.slice(0, 80), value.slice(0, 300)]));
+    void fetchBuildingInformation({ osmType, osmId, latitude, longitude, address, metadata }, undefined, buildingInfoRetry > 0)
+      .then((result) => {
+        if (!active) return;
+        setBuildingInfoStatus(result.status);
+        setBuildingInfoMessage(result.message || (result.status === "loaded" ? "Additional information loaded." : "No additional provider information is available."));
+        setExternalBuildingInfo(result.information);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setBuildingInfoStatus("error");
+        setBuildingInfoMessage(error instanceof Error ? error.message : "Building information could not be loaded.");
+        setExternalBuildingInfo(null);
+      });
+    return () => { active = false; };
+  }, [isSelected, osmType, osmId, latitude, longitude, tags, buildingInfoRetry]);
+
+  useEffect(() => {
+    if (!isSelected || !inspectorOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && (target.closest(".building-inspector-panel") || target.closest(".room-information-marker") || target.closest(".room-information-popup"))) return;
+      onInspectorOpenChange(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (selectedRoom) setSelectedRoom(null);
+      else onInspectorOpenChange(false);
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isSelected, inspectorOpen, selectedRoom, onInspectorOpenChange]);
 
   const isHighlighted = hovered || isSelected;
   const plinthMat = useMemo(
@@ -896,8 +1134,19 @@ function Building({
     [blueprint.primaryMaterialKind, blueprint.palette.primary, isHighlighted]
   );
   const floorHeight = height / floorCount;
-  const floorGap = floorHeight * floorGapRatio;
   const exploded = viewMode === "exploded";
+  const showModeFloors = viewMode === "floor" || viewMode === "exploded" || viewMode === "highlight" || viewMode === "transparent" || viewMode === "cutaway" || (viewMode === "building" && showFloorGeometry);
+  const transparentShell = viewMode === "transparent";
+  const explodedSupports = useMemo(() => {
+    const points = shape.getPoints();
+    const center = points.reduce((sum, point) => sum.add(point), new THREE.Vector2()).multiplyScalar(1 / Math.max(1, points.length));
+    const quadrants = [[-1, -1], [-1, 1], [1, -1], [1, 1]] as const;
+    return quadrants.map(([sx, sy]) => {
+      const point = points.filter((candidate) => Math.sign(candidate.x - center.x) === sx && Math.sign(candidate.y - center.y) === sy)
+        .sort((a, b) => b.distanceToSquared(center) - a.distanceToSquared(center))[0] ?? center;
+      return [center.x + (point.x - center.x) * 0.88, center.y + (point.y - center.y) * 0.88] as const;
+    });
+  }, [shape]);
 
   useEffect(() => {
     onFloorViewActiveChange(buildingId, showFloorGeometry);
@@ -918,6 +1167,11 @@ function Building({
     const far = dist > 560;
     if (far !== isFarLod) setIsFarLod(far);
   });
+  useFrame((_, delta) => {
+    if (!explodedRoofRef.current) return;
+    const targetY = exploded ? getExplodedRoofOffset(floorCount, floorHeight, floorGapRatio) : 0;
+    explodedRoofRef.current.position.y = THREE.MathUtils.damp(explodedRoofRef.current.position.y, targetY, 12, delta);
+  });
   const floorLevels = useMemo(() => {
     const mappedLevels = indoorFeatures.flatMap(
       (feature) => getIndoorFeatureLevels(feature.tags) ?? []
@@ -930,6 +1184,9 @@ function Building({
   const mappedFeatureCount = indoorFeatures.filter((feature) => {
     return hasRenderableIndoorGeometry(feature);
   }).length;
+  const hasMappedWalls = indoorFeatures.some(
+    (feature) => feature.tags.indoor === "wall" && hasRenderableIndoorGeometry(feature)
+  );
   const roomCount = (level: number) =>
     indoorFeatures.filter((feature) => {
       if (feature.tags.indoor !== "room") return false;
@@ -995,8 +1252,9 @@ function Building({
 
   return (
     <group userData={{ exportToGLB: true, buildingTags: tags }}>
-      {showFloorGeometry ? (
-        floorLevels.map((floorLevel, floorIndex) => (
+      {showModeFloors ? (
+        <>
+        {floorLevels.map((floorLevel, floorIndex) => (
           (viewMode !== "floor" || selectedFloor === floorLevel) && (
           <BuildingFloor
             key={floorLevel}
@@ -1005,16 +1263,24 @@ function Building({
             floorLevel={floorLevel}
             floorLabel={floorLabel(floorLevel)}
             floorHeight={floorHeight}
+            separationRatio={floorGapRatio}
             exploded={exploded}
-            floorGap={floorGap}
             active={hovered || isSelected}
             highlighted={selectedFloor === floorLevel}
             floorMaterial={primarySectionMat}
+            transparent={transparentShell}
             indoorFeatures={indoorFeatures}
             showIndoorData={showIndoorData}
             showProceduralInterior={showProceduralInterior}
+            showRoomMarkers={selectedFloor === null ? floorLevel === 0 : selectedFloor === floorLevel}
             selectedRoomId={selectedRoom?.id ?? null}
-            onRoomSelect={(feature) => setSelectedRoom(feature)}
+            onRoomSelect={(feature) => {
+              setSelectedRoom(feature);
+              if (feature) {
+                setSelectedFloor(floorLevel);
+                onWalkthroughFloorChange(floorLevel);
+              }
+            }}
             onHover={(event) => {
               setHovered(true);
               event.stopPropagation();
@@ -1032,7 +1298,17 @@ function Building({
             labelDistanceFactor={height * 2.8}
           />
           )
-        ))
+        ))}
+        {exploded && explodedSupports.map(([x, z], index) => (
+          <mesh key={`exploded-support-${index}`} geometry={EXPLODED_SUPPORT_GEOMETRY} material={EXPLODED_SUPPORT_MATERIAL}
+            position={[x, (height + getExplodedRoofOffset(floorCount, floorHeight, floorGapRatio)) / 2, -z]} scale={[1, height + getExplodedRoofOffset(floorCount, floorHeight, floorGapRatio), 1]} castShadow receiveShadow />
+        ))}
+        {(exploded || (viewMode === "building" && showFloorGeometry)) && (
+          <group ref={explodedRoofRef} userData={{ exportToGLB: true, explodedRoof: true }}>
+            <mesh geometry={generatedGeom.roofGeometry} material={roofMat} castShadow receiveShadow />
+          </group>
+        )}
+        </>
       ) : isFarLod ? (
         <mesh
           geometry={generatedGeom.fallbackSilhouetteGeometry}
@@ -1077,7 +1353,7 @@ function Building({
         >
           <mesh
             geometry={generatedGeom.plinthGeometry}
-            material={plinthMat}
+            material={transparentShell ? transparentMaterial(plinthMat) : plinthMat}
             castShadow
             receiveShadow
           />
@@ -1085,7 +1361,7 @@ function Building({
             <mesh
               key={`sec-${idx}`}
               geometry={sec.geometry}
-              material={getSurfaceMaterial(sec.materialKind, sec.color, isHighlighted)}
+              material={transparentShell ? transparentMaterial(getSurfaceMaterial(sec.materialKind, sec.color, isHighlighted)) : getSurfaceMaterial(sec.materialKind, sec.color, isHighlighted)}
               castShadow
               receiveShadow
             />
@@ -1101,7 +1377,7 @@ function Building({
           ))}
           <mesh
             geometry={generatedGeom.roofGeometry}
-            material={roofMat}
+            material={transparentShell ? transparentMaterial(roofMat) : roofMat}
             castShadow
             receiveShadow
           />
@@ -1131,7 +1407,7 @@ function Building({
             </div>
           </Html>
         )}
-        {isSelected && inspectorOpen && (
+        {isSelected && inspectorOpen && !selectedRoom && (
           <Html fullscreen style={{ pointerEvents: "none" }}>
             <div
               role="dialog"
@@ -1142,17 +1418,21 @@ function Building({
               style={{
                 pointerEvents: "auto",
                 color: "#182334",
-                backgroundColor: "#f8fafc",
-                border: "1px solid #cbd5e1",
+                backgroundColor: "rgba(241, 245, 249, 0.88)",
+                border: "1px solid rgba(255, 255, 255, 0.72)",
                 padding: "18px",
                 borderRadius: "12px",
                 fontFamily: "system-ui, -apple-system, sans-serif",
                 fontSize: "13px",
                 boxSizing: "border-box",
                 boxShadow: "0 16px 42px rgba(2, 8, 23, 0.28)",
+                backdropFilter: "blur(18px)",
+                WebkitBackdropFilter: "blur(18px)",
                 display: "flex",
                 flexDirection: "column",
-                gap: "12px",
+                gap: "9px",
+                height: "min(700px, calc(100vh - 134px))",
+                overflow: "hidden",
               }}
             >
               <div
@@ -1170,7 +1450,7 @@ function Building({
                     Building inspector
                   </div>
                   <div style={{ marginTop: "4px", color: "#0f172a", fontWeight: 700, fontSize: "18px", lineHeight: 1.25 }}>
-                    {tags.name || "Unnamed building"}
+                    {externalBuildingInfo?.name || tags.name || "Unnamed building"}
                   </div>
                 </div>
                 <button
@@ -1190,7 +1470,39 @@ function Building({
                   Hide
                 </button>
               </div>
+              <div role="tablist" aria-label="Building inspector sections" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "5px", padding: "5px", borderRadius: "9px", background: "#e8edf3" }}>
+                {(["information", "controls"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    id={`building-inspector-tab-${tab}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={inspectorTab === tab}
+                    aria-controls="building-inspector-tabpanel"
+                    onClick={() => {
+                      setInspectorTab(tab);
+                      if (tab === "controls") setExplorationActive(true);
+                    }}
+                    style={{ border: inspectorTab === tab ? "1px solid #cbd5e1" : "1px solid transparent", borderRadius: "7px", padding: "9px 8px", color: inspectorTab === tab ? "#0f172a" : "#64748b", background: inspectorTab === tab ? "#ffffff" : "transparent", boxShadow: inspectorTab === tab ? "0 1px 3px rgba(15,23,42,.1)" : "none", fontSize: "12px", fontWeight: 700, cursor: "pointer" }}
+                  >
+                    {tab === "information" ? "Description & Information" : "Interactive Controls"}
+                  </button>
+                ))}
+              </div>
+              <div
+                ref={inspectorTabPanelRef}
+                id="building-inspector-tabpanel"
+                role="tabpanel"
+                aria-labelledby={`building-inspector-tab-${inspectorTab}`}
+                onScroll={(event) => {
+                  const scrollTop = event.currentTarget.scrollTop;
+                  setInspectorScrollPositions((positions) => ({ ...positions, [inspectorTab]: scrollTop }));
+                }}
+                style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", overflowX: "hidden", overscrollBehavior: "contain", paddingRight: "3px" }}
+              >
+              {inspectorTab === "information" && <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
               <section
+                className="inspector-glass-card"
                 aria-label="Architectural identity"
                 style={{
                   padding: "9px 10px",
@@ -1224,8 +1536,46 @@ function Building({
                   Roof: {blueprint.roof.roofType.replace(/_/g, " ")} · Facade: {blueprint.facade.windowPattern.replace(/_/g, " ")}
                 </div>
               </section>
+              <section
+                className="inspector-glass-card"
+                aria-label="Building information"
+                aria-live="polite"
+                style={{
+                  padding: "9px 10px",
+                  borderRadius: "8px",
+                  background: "#ffffff",
+                  border: "1px solid #dbe2ea",
+                  color: "#334155",
+                  fontSize: "11.5px",
+                  lineHeight: 1.55,
+                }}
+              >
+                <div style={{ fontWeight: 700, color: "#0f172a", marginBottom: "4px" }}>Building information</div>
+                <div>Name: {externalBuildingInfo?.name || tags.name || "Unavailable"}</div>
+                <div>Address: {externalBuildingInfo?.address || formatOsmAddress(tags) || "Unavailable"}</div>
+                <div>Building type: {externalBuildingInfo?.buildingType || tags.building || "Unavailable"}</div>
+                <div>Usage: {tags["building:use"] || tags.amenity || tags.shop || tags.office || "Unavailable"}</div>
+                <div>Height: {externalBuildingInfo?.heightMeters !== undefined ? formatMeters(externalBuildingInfo.heightMeters) : `${formatMeters(height)}${heightIsEstimated ? " (estimated)" : " (OSM)"}`}</div>
+                <div>Floors: {externalBuildingInfo?.floorCount !== undefined ? externalBuildingInfo.floorCount : reportedFloorCount ?? `${floorCount} (estimated)`}</div>
+                <div>Description: {externalBuildingInfo?.description || tags.description || "Unavailable"}</div>
+                <div>Information source: {externalBuildingInfo?.source || (externalBuildingInfo ? "External building information provider" : "OpenStreetMap tags; external provider data unavailable")}</div>
+                {externalBuildingInfo?.externalUrl && (
+                  <div><a href={externalBuildingInfo.externalUrl} target="_blank" rel="noreferrer" style={{ color: "#0369a1" }}>Open external building information</a></div>
+                )}
+                <div style={{ color: buildingInfoStatus === "error" ? "#b91c1c" : "#64748b", marginTop: "3px" }}>
+                  {buildingInfoStatus === "loading" ? "Loading external information…" : buildingInfoMessage}
+                </div>
+                {buildingInfoStatus === "error" && (
+                  <button type="button" onClick={() => setBuildingInfoRetry((value) => value + 1)} style={{ marginTop: "4px", padding: "4px 7px", border: "1px solid #94a3b8", borderRadius: "4px", color: "#334155", background: "#fff", cursor: "pointer" }}>Retry external lookup</button>
+                )}
+                <div style={{ color: "#94a3b8", fontSize: "10px" }}>OSM ID: {osmType}/{osmId} · {latitude.toFixed(5)}, {longitude.toFixed(5)}</div>
+                <div>OpenStreetMap: <a href={`https://www.openstreetmap.org/${osmType}/${osmId}`} target="_blank" rel="noreferrer" style={{ color: "#0369a1" }}>View mapped building</a></div>
+              </section>
+              </div>}
+              {inspectorTab === "controls" && <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             {isSelected && (
               <section
+                className="inspector-glass-card"
                 aria-label="Exploded floor controls"
                 style={{
                   margin: "10px 0 8px",
@@ -1298,7 +1648,9 @@ function Building({
                       <div>
                         {mappedFeatureCount} mapped interior feature{mappedFeatureCount === 1 ? "" : "s"} · OpenStreetMap
                       </div>
+                      <div>Mapped features come from OSM; generated wall and furniture details are simulations, not surveyed plans.</div>
                       <div>Unlevelled features are shown on the ground floor; mapped level tags determine other floors.</div>
+                      {!hasMappedWalls && <div style={{ color: "#92400e" }}>No mapped wall geometry is available; walkthrough walls are simulated.</div>}
                       <button
                         type="button"
                         aria-pressed={showIndoorData}
@@ -1390,11 +1742,14 @@ function Building({
                   </button>
                 ) : (
                   <>
-                    <div style={{ display: "flex", gap: "4px", marginTop: "9px" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "4px", marginTop: "9px" }}>
                       {([
                         ["building", "Full building"],
+                        ["exploded", "Exploded view"],
                         ["floor", "Isolate floor"],
-                        ["exploded", "Exploded"],
+                        ["highlight", "Floor highlight"],
+                        ["transparent", "Transparent"],
+                        ["cutaway", "Cutaway"],
                       ] as const).map(([mode, label]) => (
                         <button
                           key={mode}
@@ -1402,7 +1757,16 @@ function Building({
                           aria-pressed={viewMode === mode}
                           onClick={() => {
                             setViewMode(mode);
-                            setShowFloorGeometry(mode !== "building");
+                            setShowFloorGeometry(mode === "building" || ["floor", "exploded", "highlight", "cutaway"].includes(mode));
+                            if (mode === "building") {
+                              setShowIndoorData(false);
+                              setShowProceduralInterior(false);
+                            }
+                            if (["exploded", "highlight", "cutaway"].includes(mode) && selectedFloor === null) setSelectedFloor(0);
+                            if (mode === "cutaway" || mode === "exploded" || mode === "transparent") {
+                              setShowIndoorData(hasMappedWalls);
+                              setShowProceduralInterior(!hasMappedWalls);
+                            }
                             if (mode === "exploded" && selectedFloor === null) {
                               setSelectedFloor(0);
                             }
@@ -1433,7 +1797,7 @@ function Building({
                               setExplorationActive(true);
                               setShowFloorGeometry(true);
                               setShowIndoorData(mappedFeatureCount > 0);
-                              setShowProceduralInterior(mappedFeatureCount === 0);
+                              setShowProceduralInterior(!hasMappedWalls);
                               if (viewMode === "building") setViewMode("floor");
                               if (selectedFloor === null) {
                                 setSelectedFloor(0);
@@ -1470,10 +1834,26 @@ function Building({
                           fontSize: "10px",
                         }}
                       >
-                        Click the 3D view, then use WASD and mouse-look · Esc to exit
+                        Click the 3D view · WASD move · Shift sprint · Space jump · Mouse/touch look · Esc exits
                       </div>
                     )}
                     {cameraView === "walkthrough" && (
+                      <div style={{ display: "flex", gap: 5, marginTop: 5 }}>
+                      <button type="button" onClick={() => {
+                        const target = document.querySelector(".mapforge-scene");
+                        if (!document.fullscreenElement) void target?.requestFullscreen?.();
+                        else void document.exitFullscreen();
+                      }} style={{
+                          flex: 1,
+                          border: "1px solid #94a3b8",
+                          borderRadius: "5px",
+                          padding: "6px",
+                          color: "#1e293b",
+                          background: "#fff",
+                          cursor: "pointer",
+                        }}>
+                        Fullscreen
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1483,6 +1863,7 @@ function Building({
                           setShowFloorGeometry(false);
                         }}
                         style={{
+                          flex: 1,
                           width: "100%",
                           marginTop: "5px",
                           border: "1px solid #b91c1c",
@@ -1495,6 +1876,7 @@ function Building({
                       >
                         Exit walkthrough
                       </button>
+                      </div>
                     )}
                     <div style={{ marginTop: "8px", color: "#475569", fontSize: "11px" }}>
                       Floors · mapped rooms
@@ -1533,50 +1915,6 @@ function Building({
                         </button>
                       ))}
                     </div>
-                    {selectedRoom && (
-                      <div
-                        style={{
-                          marginTop: "8px",
-                          padding: "8px",
-                          border: "1px solid #0284c7",
-                          borderRadius: "6px",
-                          background: "source" in selectedRoom && selectedRoom.source === "demo_generated" ? "#f0fdf4" : "#fffbeb",
-                          color: "source" in selectedRoom && selectedRoom.source === "demo_generated" ? "#166534" : "#78350f",
-                          fontSize: "11px",
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-                          <strong>
-                            {"tags" in selectedRoom
-                              ? selectedRoom.tags["room:name"] || selectedRoom.tags.name || `Room ${selectedRoom.id}`
-                              : selectedRoom.name}
-                          </strong>
-                          <span
-                            style={{
-                              fontSize: "9px",
-                              fontWeight: 700,
-                              padding: "2px 5px",
-                              borderRadius: "4px",
-                              background: "source" in selectedRoom && selectedRoom.source === "demo_generated" ? "#bbf7d0" : "#fed7aa",
-                              color: "source" in selectedRoom && selectedRoom.source === "demo_generated" ? "#14532d" : "#9a3412",
-                            }}
-                          >
-                            {"source" in selectedRoom && selectedRoom.source === "demo_generated" ? "DEMO LAYOUT" : "REAL OSM DATA"}
-                          </span>
-                        </div>
-                        <div>Floor: {selectedFloor !== null ? floorLabel(selectedFloor) : "N/A"}</div>
-                        <div>
-                          {"tags" in selectedRoom
-                            ? `Source: OpenStreetMap · indoor=${selectedRoom.tags.indoor}`
-                            : `Type: ${selectedRoom.type.toUpperCase()} · Architectural layout simulation`}
-                        </div>
-                        <div>
-                          {"tags" in selectedRoom && (selectedRoom.tags.width || selectedRoom.tags.length)
-                            ? `Dimensions: ${selectedRoom.tags.width || "unknown"} × ${selectedRoom.tags.length || "unknown"} m`
-                            : "Dimensions: Proportional to floor footprint"}
-                        </div>
-                      </div>
-                    )}
                   </>
                 )}
                 {exploded && (
@@ -1588,12 +1926,12 @@ function Building({
                       fontSize: "11px",
                     }}
                   >
-                    Floor separation: {Math.round(floorGapRatio * 100)}% of floor height
+                    Floor separation: {Math.round(floorGapRatio * 100)}% of original floor height
                     <input
                       aria-label="Floor separation"
                       type="range"
-                      min="0.05"
-                      max="0.8"
+                      min={FLOOR_SEPARATION_MIN}
+                      max={FLOOR_SEPARATION_MAX}
                       step="0.05"
                       value={floorGapRatio}
                       onChange={(event) => setFloorGapRatio(Number(event.target.value))}
@@ -1643,8 +1981,17 @@ function Building({
                     </div>
                   </div>
                 )}
+                <button
+                  type="button"
+                  onClick={() => { setExportType("glb"); setAction(true); }}
+                  style={{ width: "100%", marginTop: "10px", padding: "9px 10px", border: "1px solid #0f766e", borderRadius: "6px", color: "#ffffff", background: "#0f766e", fontSize: "12px", fontWeight: 700, cursor: "pointer" }}
+                >
+                  Export current view as GLB
+                </button>
               </section>
             )}
+              </div>}
+              {inspectorTab === "information" && <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             {["building", "height", "building:levels", "amenity", "denomination"].map(
               (key) =>
                 tags[key] &&
@@ -1875,6 +2222,8 @@ function Building({
                 )}
               </div>
             )}
+              </div>}
+              </div>
           </div>
         </Html>
       )}
@@ -2834,6 +3183,10 @@ export function Space({
     const { refLat, refLng, scaleX, scaleY } = projection;
     const result: Array<{
       buildingId: string;
+      osmId: number;
+      osmType: "way" | "relation";
+      latitude: number;
+      longitude: number;
       shape: THREE.Shape;
       height: number;
       floorCount: number;
@@ -2905,6 +3258,10 @@ export function Space({
       const focusRadius = Math.max(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, height, 8);
       result.push({
         buildingId: `${bld.id ?? "building"}-${index}`,
+        osmId: Number.isSafeInteger(bld.osmId) ? Math.abs(bld.osmId) : Math.abs(Number(bld.id) || index + 1),
+        osmType: bld.osmType === "relation" || bld.id < 0 ? "relation" : "way",
+        latitude: centroidLat,
+        longitude: centroidLng,
         shape,
         height,
         floorCount,
@@ -3009,8 +3366,7 @@ export function Space({
           ] as [THREE.Vector2, THREE.Vector2])
         )
       );
-    return mappedWalls.length > 0 ||
-      selectedBuilding.indoorFeatures.some(hasRenderableIndoorGeometry)
+    return mappedWalls.length > 0
       ? mappedWalls
       : generateDemoInterior(selectedBuilding.shape, activeWalkthroughFloor).wallSegments;
   }, [selectedBuilding, activeWalkthroughFloor]);
@@ -3074,6 +3430,10 @@ export function Space({
         <Building
           key={item.buildingId}
           buildingId={item.buildingId}
+          osmId={item.osmId}
+          osmType={item.osmType}
+          latitude={item.latitude}
+          longitude={item.longitude}
           shape={item.shape}
           height={item.height}
           floorCount={item.floorCount}
@@ -3096,6 +3456,10 @@ export function Space({
           inspectorOpen={inspectorOpen}
           onInspectorOpenChange={onInspectorOpenChange}
           onSelect={(id) => {
+            if (id === null && selectedBuildingId === item.buildingId && !inspectorOpen) {
+              onInspectorOpenChange(true);
+              return;
+            }
             setSelectedBuildingId((current) => (current === id ? null : id));
             onCameraViewChange("orbit");
             if (id) onInspectorOpenChange(true);

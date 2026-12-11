@@ -38,10 +38,10 @@ afterEach(() => {
   else process.env.OVERPASS_FALLBACK_URL_2 = originalFallback2;
 });
 
-describe("Overpass API proxy", () => {
+describe("Overpass API proxy", { concurrency: false }, () => {
   test("accepts POST queries and returns valid upstream map data", async () => {
     let forwardedBody = "";
-    process.env.OVERPASS_API_URL = "https://overpass.example/api/interpreter";
+    process.env.OVERPASS_API_URL = "https://six-oh-six-primary.example/api/interpreter";
     process.env.OVERPASS_FALLBACK_URL = "https://fallback.example/api/interpreter";
     globalThis.fetch = async (_input, init) => {
       forwardedBody = String(init?.body);
@@ -112,8 +112,8 @@ describe("Overpass API proxy", () => {
   });
 
   test("falls through after an upstream 406 and does not send an Accept header", async () => {
-    process.env.OVERPASS_API_URL = "https://overpass.example/api/interpreter";
-    process.env.OVERPASS_FALLBACK_URL = "https://fallback.example/api/interpreter";
+    process.env.OVERPASS_API_URL = "https://six-oh-six-primary.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL = "https://six-oh-six-fallback.example/api/interpreter";
     const query = `not-acceptable-query-${Date.now()}-${Math.random()}`;
     const requestHeaders: Headers[] = [];
     let calls = 0;
@@ -135,12 +135,12 @@ describe("Overpass API proxy", () => {
   });
 
   test("reports mixed mirror failures as a clear service error", async () => {
-    process.env.OVERPASS_API_URL = "https://primary.example/api/interpreter";
-    process.env.OVERPASS_FALLBACK_URL = "https://fallback.example/api/interpreter";
-    process.env.OVERPASS_FALLBACK_URL_2 = "https://fallback-2.example/api/interpreter";
+    process.env.OVERPASS_API_URL = "https://mixed-primary.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL = "https://mixed-fallback.example/api/interpreter";
+    process.env.OVERPASS_FALLBACK_URL_2 = "https://mixed-fallback-2.example/api/interpreter";
     const query = `mixed-failure-query-${Date.now()}-${Math.random()}`;
     globalThis.fetch = async (input) => {
-      if (String(input).includes("fallback.example")) {
+      if (String(input).includes("mixed-fallback")) {
         return new Response("temporarily overloaded", { status: 503 });
       }
       throw new Error("upstream connection refused");
@@ -206,7 +206,7 @@ describe("Overpass API proxy", () => {
     assert.deepEqual(JSON.parse(response.body ?? "{}").elements, [{ type: "way", id: 42 }]);
   });
 
-  test("uses the LZ4 Overpass mirror as a default fallback", async () => {
+  test("uses a regional endpoint and a second public mirror by default", async () => {
     delete process.env.OVERPASS_API_URL;
     delete process.env.OVERPASS_FALLBACK_URL;
     delete process.env.OVERPASS_FALLBACK_URL_2;
@@ -221,10 +221,35 @@ describe("Overpass API proxy", () => {
     await overpass({ method: "POST", body: query }, response);
 
     assert.equal(response.statusCode, 502);
-    assert.ok(endpoints.includes("https://overpass-api.de/api/interpreter"));
-    assert.ok(endpoints.includes("https://lz4.overpass-api.de/api/interpreter"));
-    assert.ok(endpoints.includes("https://maps.mail.ru/osm/tools/overpass/api/interpreter"));
-    assert.ok(!endpoints.includes("https://overpass.openstreetmap.ru/api/interpreter"));
+    assert.ok(endpoints.includes("https://ovp.dresel.systems/api/interpreter"));
+    assert.ok(endpoints.includes("https://overpass.private.coffee/api/interpreter"));
+    assert.ok(!endpoints.some((endpoint) => /overpass-api\.de|overpass\.kumi\.systems|maps\.mail\.ru/.test(endpoint)));
+  });
+
+  test("deduplicates concurrent identical proxy requests", async () => {
+    process.env.OVERPASS_API_URL = "https://dedupe.example/api/interpreter";
+    const query = `concurrent-cache-${Date.now()}-${Math.random()}`;
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    globalThis.fetch = async () => {
+      calls += 1;
+      await gate;
+      return new Response(JSON.stringify({ elements: [{ type: "way", id: 10 }] }), { status: 200 });
+    };
+    const first = createResponse();
+    const second = createResponse();
+    const pending = [
+      overpass({ method: "POST", body: query }, first),
+      overpass({ method: "POST", body: query }, second),
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await Promise.all(pending);
+    assert.equal(calls, 1);
+    assert.equal(first.statusCode, 200);
+    assert.equal(second.statusCode, 200);
+    assert.deepEqual(JSON.parse(first.body ?? "{}"), JSON.parse(second.body ?? "{}"));
   });
 
   test("starts a fallback mirror before the slow primary reaches its timeout", async () => {
@@ -261,9 +286,14 @@ describe("Overpass API proxy", () => {
     assert.match(app, /finally\s*\{[\s\S]*?setIsFetchingBuildings\(false\)/);
     assert.match(app, /if \(controller\.signal\.aborted\)[\s\S]*?setBuildStatus\(""\)/);
     assert.match(app, /const query = `\[out:json\]\[timeout:15\]/);
-    assert.match(app, /const extrasQuery = `\[out:json\]\[timeout:12\]/);
-    assert.match(app, /const extrasQuery = `[\s\S]*?nwr\["indoor"/);
+    assert.match(app, /function createOptionalLayersQuery\(bbox: string\)/);
+    assert.match(app, /const extrasQuery = createOptionalLayersQuery\(bbox\)/);
+    assert.match(app, /function createOptionalLayersQuery\(bbox: string\)[\s\S]*?nwr\["indoor"/);
     assert.match(app, /setStep\(2\);[\s\S]*?const extrasQuery/);
+    assert.match(app, /Failed optional layers: \$\{OPTIONAL_LAYER_LABELS\.join/);
+    assert.match(app, /optionalOnly \? "cached building footprints"/);
+    assert.match(app, /Map data request timed out after 40 seconds/);
+    assert.match(app, /aria-valuenow=\{Math\.round\(buildProgress\)\}/);
     assert.doesNotMatch(app, /p = p \+ \(85 - p\)/);
     assert.match(app, /Cancel generation/);
     assert.doesNotMatch(app, /nwr\["level"\]/);

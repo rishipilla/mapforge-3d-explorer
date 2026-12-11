@@ -7,6 +7,7 @@ type ActionStore = {
   includeGroundPlane: boolean;
 
   setAction: (action: boolean) => void;
+  setExportType: (exportType: "glb" | "fleet") => void;
   setFleet: (fleetSpaceId: string, exportType: "glb" | "fleet") => void;
   setIncludeGroundPlane: (v: boolean) => void;
 };
@@ -17,6 +18,7 @@ export const useActionStore = create<ActionStore>((set) => ({
   exportType: "glb",
   includeGroundPlane: true,
   setAction: (action) => set(() => ({ action: action })),
+  setExportType: (exportType) => set(() => ({ exportType })),
   setFleet: (fleetSpaceId, exportType) =>
     set(() => ({ fleetSpaceId: fleetSpaceId, exportType: exportType })),
   setIncludeGroundPlane: (v) => set(() => ({ includeGroundPlane: v })),
